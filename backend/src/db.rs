@@ -30,6 +30,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "005_one_open_session_per_contact.sql",
         include_str!("../migrations/005_one_open_session_per_contact.sql"),
     ),
+    (
+        "006_dedup_by_id_and_text.sql",
+        include_str!("../migrations/006_dedup_by_id_and_text.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -347,7 +351,7 @@ impl Db {
         let rows: Vec<MessageRow> = sqlx::query_as(
             "SELECT message_id, session_id, direction, text, sent_by_user_id, sent_by_username,
                     CAST(timestamp AS TEXT), delivery_status
-             FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
+             FROM messages WHERE session_id = ? ORDER BY timestamp, rowid",
         )
         .bind(session_id)
         .fetch_all(&self.pool)
@@ -379,8 +383,8 @@ impl Db {
     }
 
     /// Inserts a new message. `sent_by_user_id` is None for inbound messages.
-    /// `gateway_message_id` is the SMS Gate message ID used to deduplicate
-    /// webhook retries (None for outbound). `timestamp` is the authoritative
+    /// `gateway_message_id` is the SMS Gate message ID used, together with the
+    /// text, to deduplicate webhook retries (None for outbound). `timestamp` is the authoritative
     /// message time. Outbound messages start out PENDING; see
     /// `set_delivery_status`. Returns the new message_id, or Ok(None) if the
     /// message was already recorded.
@@ -868,6 +872,26 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn different_messages_may_share_a_gateway_id() {
+        let db = test_db().await;
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
+        for text in ["first", "second"] {
+            let stored = db
+                .create_message(
+                    &session.session_id,
+                    "INBOUND",
+                    text,
+                    None,
+                    Some("gw-1"),
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            assert!(stored.is_some(), "{text}");
+        }
     }
 
     #[tokio::test]

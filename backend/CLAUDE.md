@@ -84,7 +84,7 @@ RPCs that touch a contact or session load it through `accessible_contact()` / `a
 
 ### Deduplication
 
-`create_message()` accepts an optional `gateway_message_id`. The column has a unique index; duplicate webhook deliveries are silently ignored with an `INSERT OR IGNORE`.
+`create_message()` accepts an optional `gateway_message_id`. SMS Gate's ID is only a 32-bit hash and not unique across messages, so the unique index covers `(gateway_message_id, text)`; duplicate webhook deliveries are silently ignored with an `INSERT OR IGNORE`.
 
 ### Database notes
 

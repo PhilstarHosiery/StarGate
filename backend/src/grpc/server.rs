@@ -647,6 +647,10 @@ impl StarGateCore for StarGateService {
     ) -> RpcResult<pb::ActionResponse> {
         let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
+        // Also guarantees that at least one admin always remains.
+        if req.user_id == caller.user_id && !req.has_global_access {
+            return Ok(Response::new(fail("cannot remove your own global access")));
+        }
         self.db
             .set_user_permissions(&req.user_id, &req.group_ids, req.has_global_access)
             .await
@@ -906,6 +910,22 @@ mod tests {
         };
         let resp = f.svc.rename_group(req(&f.hr, rename)).await.unwrap();
         assert_eq!(resp.into_inner().error_message, DUPLICATE_GROUP);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_remove_own_global_access() {
+        let f = fixture().await;
+        let set = pb::SetPermissionsRequest {
+            user_id: f.svc.tokens.validate(&f.hr).unwrap(),
+            has_global_access: false,
+            group_ids: vec![],
+        };
+        let resp = f.svc.set_user_permissions(req(&f.hr, set)).await.unwrap();
+        assert!(!resp.into_inner().success);
+        assert_eq!(
+            code(f.svc.list_users(req(&f.hr, pb::Empty {})).await),
+            Code::Ok
+        );
     }
 
     #[tokio::test]

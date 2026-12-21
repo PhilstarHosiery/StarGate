@@ -30,6 +30,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,6 +69,15 @@ public class MainController {
 
     /** A reply is on its way to the server. */
     private boolean sending;
+    /** Unsent text per session ID, so it can't end up in another conversation. */
+    private final Map<String, String> drafts = new HashMap<>();
+    /** The session the text in the reply field belongs to. */
+    private String draftSessionId;
+
+    /** Only the latest message load is rendered. */
+    private int latestLoad;
+    private boolean loadingMessages;
+
     /** The session list is being modified, so selection changes are not the user's. */
     private boolean updatingSessions;
 
@@ -162,12 +172,22 @@ public class MainController {
         placeholderLabel.setManaged(false);
 
         updateChatControls();
+        showDraft(session.getSessionId());
         messagesBox.getChildren().clear();
         loadMessages(session.getSessionId());
     }
 
+    private void showDraft(String sessionId) {
+        if (sessionId.equals(draftSessionId)) return;
+        if (draftSessionId != null) drafts.put(draftSessionId, replyField.getText());
+        draftSessionId = sessionId;
+        replyField.setText(drafts.getOrDefault(sessionId, ""));
+    }
+
     private void loadMessages(String sessionId) {
         AppState state = AppState.get();
+        int load = ++latestLoad;
+        loadingMessages = true;
         Task<List<Message>> task = new Task<>() {
             @Override
             protected List<Message> call() {
@@ -176,14 +196,29 @@ public class MainController {
         };
         // The user may have moved on to another session in the meantime.
         task.setOnSucceeded(e -> {
+            if (load != latestLoad) return;
+            loadingMessages = false;
             if (!isSelected(sessionId)) return;
             renderMessages(task.getValue());
             scrollToBottom();
         });
         task.setOnFailed(e -> {
+            if (load != latestLoad) return;
+            loadingMessages = false;
             if (isSelected(sessionId) && connected) showError("Failed to load messages.");
         });
         bg(task);
+    }
+
+    /** Adds a message the server has just stored to the open chat. */
+    private void showNewMessage(String sessionId, Runnable addBubble) {
+        if (!isSelected(sessionId)) return;
+        if (loadingMessages) {
+            loadMessages(sessionId); // the load under way may have missed it
+        } else {
+            addBubble.run();
+            scrollToBottom();
+        }
     }
 
     private static boolean isSelected(String sessionId) {
@@ -370,15 +405,13 @@ public class MainController {
 
         // "system" events (from AssignContact) carry no message text; skip display.
         if (!event.getMessageText().isEmpty()) {
-            ChatSession selected = state.getSelectedSession();
-            if (selected != null && selected.getSessionId().equals(event.getSessionId())) {
+            showNewMessage(event.getSessionId(), () -> {
                 boolean inbound = "Contact".equals(event.getSenderType());
                 String dir = inbound ? "INBOUND" : "OUTBOUND";
                 addBubble(event.getMessageText(), dir, event.getTimestamp(),
                           inbound ? "" : event.getSenderType(),
                           inbound ? "" : event.getSenderUsername(), "");
-                scrollToBottom();
-            }
+            });
 
             // Notify for inbound messages and messages from other users (not my own sends).
             boolean isMine = state.getUserId().equals(event.getSenderType());
@@ -449,11 +482,10 @@ public class MainController {
             updateChatControls();
             ActionResponse resp = task.getValue();
             if (resp.getSuccess()) {
-                replyField.clear();
-                if (isSelected(sessionId)) {
-                    addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username, "SENT");
-                    scrollToBottom();
-                }
+                drafts.remove(sessionId);
+                if (sessionId.equals(draftSessionId)) replyField.clear();
+                showNewMessage(sessionId, () ->
+                        addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username, "SENT"));
             } else {
                 // The server keeps failed messages in the history; show it.
                 if (isSelected(sessionId)) loadMessages(sessionId);

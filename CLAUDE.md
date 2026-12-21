@@ -32,7 +32,7 @@ Centralized, real-time SMS Gateway for Philstar. Remote contacts text a central 
 - **User_Groups** — Access control mapping. `(user_id, group_id)`.
 - **Contacts** — `(contact_phone PK, name nullable, group_id nullable, assigned_sim NOT NULL DEFAULT 0)`.
 - **Sessions** — Conversation threads. `(session_id, contact_phone, status OPEN|CLOSED)`.
-- **Messages** — `(message_id, session_id, direction INBOUND|OUTBOUND, text, sent_by_user_id nullable, sent_by_username nullable, timestamp, gateway_message_id nullable unique, delivery_status PENDING|SENT|FAILED nullable)` — `gateway_message_id` is used for webhook deduplication; `sent_by_username` is a snapshot, so history survives user deletion; `delivery_status` is set on outbound messages only.
+- **Messages** — `(message_id, session_id, direction INBOUND|OUTBOUND, text, sent_by_user_id nullable, sent_by_username nullable, timestamp, gateway_message_id nullable, unique with text, delivery_status PENDING|SENT|FAILED nullable)` — `gateway_message_id` is used for webhook deduplication; `sent_by_username` is a snapshot, so history survives user deletion; `delivery_status` is set on outbound messages only.
 
 ## Core Workflows
 
