@@ -1,10 +1,12 @@
 package com.philstar.stargate;
 
 import com.philstar.stargate.proto.*;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
+import io.grpc.*;
 import io.grpc.stub.StreamObserver;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.util.List;
 
 public class GrpcClient {
@@ -12,27 +14,86 @@ public class GrpcClient {
     private static final String HOST = "192.168.0.30";
     private static final int PORT = 50051;
 
+    /**
+     * Certificate the server must present, bundled at build time. Without it the
+     * client connects in plaintext; see "TLS" in README.md.
+     */
+    private static final String SERVER_CERT = "server.crt";
+
+    private static final Metadata.Key<String> AUTHORIZATION =
+            Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+
     private final ManagedChannel channel;
     private final StarGateCoreGrpc.StarGateCoreBlockingStub blocking;
     private final StarGateCoreGrpc.StarGateCoreStub async;
 
+    /** Issued by Login; sent on every later call. */
+    private volatile String sessionToken;
+    private volatile Runnable onSessionExpired = () -> {};
+
     public GrpcClient() {
-        channel = ManagedChannelBuilder.forAddress(HOST, PORT)
-                .usePlaintext()
+        this(HOST, PORT, GrpcClient.class.getResourceAsStream(SERVER_CERT));
+    }
+
+    GrpcClient(String host, int port, InputStream serverCert) {
+        channel = Grpc.newChannelBuilderForAddress(host, port, credentials(serverCert))
+                .intercept(new SessionInterceptor())
                 .build();
         blocking = StarGateCoreGrpc.newBlockingStub(channel);
         async    = StarGateCoreGrpc.newStub(channel);
     }
 
+    private static ChannelCredentials credentials(InputStream serverCert) {
+        if (serverCert == null) {
+            System.getLogger(GrpcClient.class.getName()).log(System.Logger.Level.WARNING,
+                    "No " + SERVER_CERT + " bundled: connecting to the server WITHOUT encryption");
+            return InsecureChannelCredentials.create();
+        }
+        try (serverCert) {
+            return TlsChannelCredentials.newBuilder().trustManager(serverCert).build();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Bundled " + SERVER_CERT + " is unreadable", e);
+        }
+    }
+
+    /** Attaches the session token to each call and reports when the server rejects it. */
+    private class SessionInterceptor implements ClientInterceptor {
+        @Override
+        public <Q, R> ClientCall<Q, R> interceptCall(MethodDescriptor<Q, R> method,
+                                                     CallOptions options, Channel next) {
+            return new ForwardingClientCall.SimpleForwardingClientCall<>(next.newCall(method, options)) {
+                @Override
+                public void start(Listener<R> listener, Metadata headers) {
+                    String token = sessionToken;
+                    if (token != null) headers.put(AUTHORIZATION, "Bearer " + token);
+                    super.start(new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
+                        @Override
+                        public void onClose(Status status, Metadata trailers) {
+                            if (status.getCode() == Status.Code.UNAUTHENTICATED) onSessionExpired.run();
+                            super.onClose(status, trailers);
+                        }
+                    }, headers);
+                }
+            };
+        }
+    }
+
+    /** Called on a gRPC thread, possibly more than once, when the session is no longer valid. */
+    public void setOnSessionExpired(Runnable handler) {
+        onSessionExpired = handler;
+    }
+
     public LoginResponse login(String username, String password) {
-        return blocking.login(LoginRequest.newBuilder()
+        LoginResponse resp = blocking.login(LoginRequest.newBuilder()
                 .setUsername(username)
                 .setPassword(password)
                 .build());
+        if (resp.getSuccess()) sessionToken = resp.getSessionToken();
+        return resp;
     }
 
-    public List<ChatSession> getSessions(String userId) {
-        return blocking.getSessions(User.newBuilder().setUserId(userId).build())
+    public List<ChatSession> getSessions() {
+        return blocking.getSessions(Empty.getDefaultInstance())
                 .getSessionsList();
     }
 
@@ -49,56 +110,50 @@ public class GrpcClient {
                 .getMessagesList();
     }
 
-    public ActionResponse sendReply(String sessionId, String text, String userId) {
+    public ActionResponse sendReply(String sessionId, String text) {
         return blocking.sendReply(ReplyRequest.newBuilder()
                 .setSessionId(sessionId)
                 .setMessageText(text)
-                .setUserId(userId)
                 .build());
     }
 
-    public ActionResponse renameContact(String phone, String name, String userId) {
+    public ActionResponse renameContact(String phone, String name) {
         return blocking.renameContact(RenameRequest.newBuilder()
                 .setContactPhone(phone)
                 .setName(name)
-                .setUserId(userId)
                 .build());
     }
 
-    public ActionResponse assignContact(String phone, String groupId, String userId) {
+    public ActionResponse assignContact(String phone, String groupId) {
         return blocking.assignContact(AssignRequest.newBuilder()
                 .setContactPhone(phone)
                 .setGroupId(groupId)
-                .setUserId(userId)
                 .build());
     }
 
-    public ChatSession retireContact(String phone, String userId) {
+    public ChatSession retireContact(String phone) {
         return blocking.retireContact(RetireRequest.newBuilder()
                 .setContactPhone(phone)
-                .setUserId(userId)
                 .build());
     }
 
-    public List<Group> listGroups(String userId) {
-        return blocking.listGroups(User.newBuilder().setUserId(userId).build())
+    public List<Group> listGroups() {
+        return blocking.listGroups(Empty.getDefaultInstance())
                 .getGroupsList();
     }
 
-    public ActionResponse changePassword(String userId, String currentPassword, String newPassword) {
+    public ActionResponse changePassword(String currentPassword, String newPassword) {
         return blocking.changePassword(ChangePasswordRequest.newBuilder()
-                .setUserId(userId)
                 .setCurrentPassword(currentPassword)
                 .setNewPassword(newPassword)
                 .build());
     }
 
-    public ChatSession createSession(String phone, String groupId, String contactName, String requestingUserId) {
+    public ChatSession createSession(String phone, String groupId, String contactName) {
         return blocking.createSession(CreateSessionRequest.newBuilder()
                 .setPhoneNumber(phone)
                 .setGroupId(groupId)
                 .setContactName(contactName)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
@@ -106,63 +161,55 @@ public class GrpcClient {
     // Admin
     // -------------------------------------------------------------------------
 
-    public List<UserInfo> listUsers(String requestingUserId) {
-        return blocking.listUsers(User.newBuilder().setUserId(requestingUserId).build())
+    public List<UserInfo> listUsers() {
+        return blocking.listUsers(Empty.getDefaultInstance())
                 .getUsersList();
     }
 
-    public ActionResponse createUser(String username, String password, boolean hasGlobalAccess, String requestingUserId) {
+    public ActionResponse createUser(String username, String password, boolean hasGlobalAccess) {
         return blocking.createUser(CreateUserRequest.newBuilder()
                 .setUsername(username)
                 .setPassword(password)
                 .setHasGlobalAccess(hasGlobalAccess)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
-    public ActionResponse deleteUser(String userId, String requestingUserId) {
+    public ActionResponse deleteUser(String userId) {
         return blocking.deleteUser(DeleteUserRequest.newBuilder()
                 .setUserId(userId)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
-    public Group createGroup(String name, String requestingUserId) {
+    public Group createGroup(String name) {
         return blocking.createGroup(CreateGroupRequest.newBuilder()
                 .setName(name)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
-    public ActionResponse renameGroup(String groupId, String newName, String requestingUserId) {
+    public ActionResponse renameGroup(String groupId, String newName) {
         return blocking.renameGroup(RenameGroupRequest.newBuilder()
                 .setGroupId(groupId)
                 .setNewName(newName)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
-    public ActionResponse deleteGroup(String groupId, String requestingUserId) {
+    public ActionResponse deleteGroup(String groupId) {
         return blocking.deleteGroup(DeleteGroupRequest.newBuilder()
                 .setGroupId(groupId)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
     public ActionResponse setUserPermissions(String userId, boolean hasGlobalAccess,
-                                              List<String> groupIds, String requestingUserId) {
+                                              List<String> groupIds) {
         return blocking.setUserPermissions(SetPermissionsRequest.newBuilder()
                 .setUserId(userId)
                 .setHasGlobalAccess(hasGlobalAccess)
                 .addAllGroupIds(groupIds)
-                .setRequestingUserId(requestingUserId)
                 .build());
     }
 
-    public void subscribeToInbox(String userId, StreamObserver<MessageEvent> observer) {
-        async.subscribeToInbox(User.newBuilder()
-                .setUserId(userId)
-                .build(), observer);
+    public void subscribeToInbox(StreamObserver<MessageEvent> observer) {
+        async.subscribeToInbox(Empty.getDefaultInstance(), observer);
     }
 
     public void shutdown() {

@@ -98,6 +98,9 @@ public class MainController {
         sessionList.getSelectionModel().selectedItemProperty().addListener(
                 (obs, old, selected) -> { if (selected != null) onSessionSelected(selected); });
 
+        GrpcClient grpc = state.getGrpc();
+        grpc.setOnSessionExpired(() -> Platform.runLater(() -> onSessionExpired(grpc)));
+
         loadSessions();
         startSubscription();
         initTrayIcon();
@@ -112,7 +115,7 @@ public class MainController {
         Task<List<ChatSession>> task = new Task<>() {
             @Override
             protected List<ChatSession> call() {
-                return state.getGrpc().getSessions(state.getUserId());
+                return state.getGrpc().getSessions();
             }
         };
         task.setOnSucceeded(e -> state.setSessions(task.getValue()));
@@ -214,7 +217,7 @@ public class MainController {
 
     private void startSubscription() {
         AppState state = AppState.get();
-        state.getGrpc().subscribeToInbox(state.getUserId(), new StreamObserver<>() {
+        state.getGrpc().subscribeToInbox(new StreamObserver<>() {
             @Override
             public void onNext(MessageEvent event) {
                 Platform.runLater(() -> handleEvent(event));
@@ -302,7 +305,7 @@ public class MainController {
         Task<ActionResponse> task = new Task<>() {
             @Override
             protected ActionResponse call() {
-                return state.getGrpc().sendReply(sessionId, text, userId);
+                return state.getGrpc().sendReply(sessionId, text);
             }
         };
         task.setOnSucceeded(e -> {
@@ -388,7 +391,7 @@ public class MainController {
         Task<ChatSession> task = new Task<>() {
             @Override
             protected ChatSession call() {
-                return state.getGrpc().createSession(phone, groupId, name, state.getUserId());
+                return state.getGrpc().createSession(phone, groupId, name);
             }
         };
         task.setOnSucceeded(e -> {
@@ -428,7 +431,7 @@ public class MainController {
             Task<ActionResponse> task = new Task<>() {
                 @Override
                 protected ActionResponse call() {
-                    return state.getGrpc().renameContact(phone, name, state.getUserId());
+                    return state.getGrpc().renameContact(phone, name);
                 }
             };
             task.setOnSucceeded(e -> {
@@ -470,7 +473,7 @@ public class MainController {
                 @Override
                 protected ActionResponse call() {
                     return state.getGrpc().assignContact(
-                            session.getContactPhone(), chosenId, state.getUserId());
+                            session.getContactPhone(), chosenId);
                 }
             };
             task.setOnSucceeded(e -> {
@@ -499,13 +502,12 @@ public class MainController {
         confirm.setHeaderText(null);
 
         confirm.showAndWait().filter(b -> b == ButtonType.OK).ifPresent(b -> {
-            String phone  = session.getContactPhone();
-            String userId = state.getUserId();
+            String phone = session.getContactPhone();
 
             Task<ChatSession> task = new Task<>() {
                 @Override
                 protected ChatSession call() {
-                    return state.getGrpc().retireContact(phone, userId);
+                    return state.getGrpc().retireContact(phone);
                 }
             };
             task.setOnSucceeded(e -> {
@@ -579,7 +581,7 @@ public class MainController {
 
         Task<ActionResponse> task = new Task<>() {
             @Override protected ActionResponse call() {
-                return state.getGrpc().changePassword(state.getUserId(), current, newPass);
+                return state.getGrpc().changePassword(current, newPass);
             }
         };
         task.setOnSucceeded(e -> {
@@ -603,6 +605,13 @@ public class MainController {
         } catch (Exception e) {
             showError("Failed to return to login screen.");
         }
+    }
+
+    /** The server no longer accepts our session (it expired or the server restarted). */
+    private void onSessionExpired(GrpcClient expired) {
+        if (AppState.get().getGrpc() != expired) return; // already signed out
+        onLogout();
+        showError("Your session has expired. Please sign in again.");
     }
 
     // -------------------------------------------------------------------------

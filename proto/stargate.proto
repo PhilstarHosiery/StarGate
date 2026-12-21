@@ -4,15 +4,19 @@ package philstar.stargate;
 option java_package = "com.philstar.stargate.proto";
 option java_multiple_files = true;
 
+// Every RPC except Login requires the metadata entry
+//   authorization: Bearer <LoginResponse.session_token>
+// The server derives the caller from that token and fails with UNAUTHENTICATED
+// if it is missing, unknown or expired.
 service StarGateCore {
   // Authentication
   rpc Login(LoginRequest) returns (LoginResponse);
 
   // Real-time stream — the server pushes events to the client as messages arrive
-  rpc SubscribeToInbox(User) returns (stream MessageEvent);
+  rpc SubscribeToInbox(Empty) returns (stream MessageEvent);
 
   // Fetch all sessions the user has permission to see — called on login
-  rpc GetSessions(User) returns (SessionsResponse);
+  rpc GetSessions(Empty) returns (SessionsResponse);
 
   // Fetch a session by ID — called when client receives an unknown session_id
   rpc GetSession(SessionRequest) returns (ChatSession);
@@ -38,7 +42,7 @@ service StarGateCore {
 
   // List all groups — used by clients to populate the AssignContact dropdown.
   // HR (global access) receives all groups; others receive only their accessible groups.
-  rpc ListGroups(User) returns (GroupsResponse);
+  rpc ListGroups(Empty) returns (GroupsResponse);
 
   // Create a new outbound session to a phone number that doesn't yet exist in the system
   rpc CreateSession(CreateSessionRequest) returns (ChatSession);
@@ -47,7 +51,7 @@ service StarGateCore {
   rpc ChangePassword(ChangePasswordRequest) returns (ActionResponse);
 
   // Admin — HR (global-access) only
-  rpc ListUsers(User) returns (UsersResponse);
+  rpc ListUsers(Empty) returns (UsersResponse);
   rpc CreateUser(CreateUserRequest) returns (ActionResponse);
   rpc DeleteUser(DeleteUserRequest) returns (ActionResponse);
   rpc CreateGroup(CreateGroupRequest) returns (Group);
@@ -70,16 +74,14 @@ message LoginResponse {
   string user_id           = 2;
   string error_message     = 3;
   bool   has_global_access = 4;
+  string session_token     = 5;  // send as Bearer token on every other RPC
 }
 
 // -----------------------------------------------------------------------------
 // Core entities
 // -----------------------------------------------------------------------------
 
-message User {
-  string user_id  = 1;
-  string username = 2;
-}
+message Empty {}
 
 message Contact {
   string contact_phone = 1;
@@ -150,32 +152,32 @@ message SessionRequest {
 
 message RetireRequest {
   string contact_phone = 1;
-  string user_id       = 2;
+  reserved 2;
 }
 
 message ReplyRequest {
   string session_id   = 1;
   string message_text = 2;
-  string user_id      = 3;
+  reserved 3;
 }
 
 message RenameRequest {
   string contact_phone    = 1;
   string name             = 2;
-  string user_id          = 3;
+  reserved 3;
 }
 
 message AssignRequest {
   string contact_phone = 1;
   string group_id      = 2;
-  string user_id       = 3;
+  reserved 3;
 }
 
 message CreateSessionRequest {
   string phone_number       = 1;
   string group_id           = 2;
   string contact_name       = 3;  // optional
-  string requesting_user_id = 4;
+  reserved 4;
 }
 
 // -----------------------------------------------------------------------------
@@ -195,34 +197,34 @@ message UsersResponse {
 
 message CreateGroupRequest {
   string name               = 1;
-  string requesting_user_id = 2;
+  reserved 2;
 }
 
 message RenameGroupRequest {
   string group_id           = 1;
   string new_name           = 2;
-  string requesting_user_id = 3;
+  reserved 3;
 }
 
 message DeleteGroupRequest {
   string group_id           = 1;
-  string requesting_user_id = 2;
+  reserved 2;
 }
 
 message CreateUserRequest {
   string username           = 1;
   string password           = 2;
   bool   has_global_access  = 3;
-  string requesting_user_id = 4;
+  reserved 4;
 }
 
 message DeleteUserRequest {
   string user_id            = 1;
-  string requesting_user_id = 2;
+  reserved 2;
 }
 
 message ChangePasswordRequest {
-  string user_id          = 1;
+  reserved 1;
   string current_password = 2;
   string new_password     = 3;
 }
@@ -231,5 +233,5 @@ message SetPermissionsRequest {
   string user_id            = 1;
   bool   has_global_access  = 2;
   repeated string group_ids = 3;
-  string requesting_user_id = 4;
+  reserved 4;
 }

@@ -95,8 +95,8 @@ public class AdminController {
         AppState state = AppState.get();
         Task<Void> task = new Task<>() {
             @Override protected Void call() {
-                List<Group>    g = state.getGrpc().listGroups(state.getUserId());
-                List<UserInfo> u = state.getGrpc().listUsers(state.getUserId());
+                List<Group>    g = state.getGrpc().listGroups();
+                List<UserInfo> u = state.getGrpc().listUsers();
                 Platform.runLater(() -> {
                     groups.setAll(g);
                     users.setAll(u);
@@ -134,7 +134,7 @@ public class AdminController {
         AppState state = AppState.get();
         Task<Group> task = new Task<>() {
             @Override protected Group call() {
-                return state.getGrpc().createGroup(name, state.getUserId());
+                return state.getGrpc().createGroup(name);
             }
         };
         task.setOnSucceeded(e -> {
@@ -161,7 +161,7 @@ public class AdminController {
             AppState state = AppState.get();
             Task<ActionResponse> task = new Task<>() {
                 @Override protected ActionResponse call() {
-                    return state.getGrpc().renameGroup(selected.getId(), newName, state.getUserId());
+                    return state.getGrpc().renameGroup(selected.getId(), newName);
                 }
             };
             task.setOnSucceeded(e -> {
@@ -191,7 +191,7 @@ public class AdminController {
             AppState state = AppState.get();
             Task<ActionResponse> task = new Task<>() {
                 @Override protected ActionResponse call() {
-                    return state.getGrpc().deleteGroup(selected.getId(), state.getUserId());
+                    return state.getGrpc().deleteGroup(selected.getId());
                 }
             };
             task.setOnSucceeded(e -> {
@@ -227,7 +227,7 @@ public class AdminController {
         AppState state = AppState.get();
         Task<ActionResponse> task = new Task<>() {
             @Override protected ActionResponse call() {
-                return state.getGrpc().createUser(username, password, globalAccess, state.getUserId());
+                return state.getGrpc().createUser(username, password, globalAccess);
             }
         };
         task.setOnSucceeded(e -> {
@@ -259,7 +259,7 @@ public class AdminController {
             AppState state = AppState.get();
             Task<ActionResponse> task = new Task<>() {
                 @Override protected ActionResponse call() {
-                    return state.getGrpc().deleteUser(selected.getUserId(), state.getUserId());
+                    return state.getGrpc().deleteUser(selected.getUserId());
                 }
             };
             task.setOnSucceeded(e -> {
@@ -297,7 +297,7 @@ public class AdminController {
         Task<ActionResponse> task = new Task<>() {
             @Override protected ActionResponse call() {
                 return state.getGrpc().setUserPermissions(
-                        selected.getUserId(), globalAccess, selectedGroupIds, state.getUserId());
+                        selected.getUserId(), globalAccess, selectedGroupIds);
             }
         };
         task.setOnSucceeded(e -> {

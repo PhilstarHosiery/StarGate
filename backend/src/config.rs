@@ -18,6 +18,8 @@ pub struct Config {
 pub struct ServerConfig {
     pub grpc_addr: String,    // e.g. ":50051"
     pub webhook_addr: String, // e.g. ":8080"
+    pub tls_cert: String,     // PEM certificate for the gRPC server; empty = plaintext
+    pub tls_key: String,      // PEM private key matching tls_cert
 }
 
 #[derive(Debug, Default, Deserialize)]

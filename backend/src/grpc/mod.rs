@@ -1,3 +1,4 @@
+mod auth;
 mod server;
 mod streams;
 

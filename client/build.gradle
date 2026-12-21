@@ -172,6 +172,9 @@ run {
 }
 
 compileJava {
+    // srcDirs above are plain paths, so Gradle can't infer this and would use stale stubs.
+    dependsOn 'generateProto'
+
     // options.compilerArgs += ["-Xlint:unchecked"]
 
     doFirst {

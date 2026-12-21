@@ -6,8 +6,10 @@ import javafx.fxml.FXMLLoader;
 import javafx.scene.Scene;
 import javafx.scene.image.Image;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 
 import java.io.IOException;
+import java.util.List;
 
 import gradle.GradleProject;
 
@@ -28,6 +30,10 @@ public class StarGateApp extends Application {
     }
 
     public static void showLogin() throws IOException {
+        // The admin window belongs to the session that is ending.
+        for (Window w : List.copyOf(Window.getWindows())) {
+            if (w instanceof Stage s && s.getOwner() == primaryStage) s.close();
+        }
         FXMLLoader loader = new FXMLLoader(StarGateApp.class.getResource("login.fxml"));
         Scene scene = new Scene(loader.load(), 400, 340);
         primaryStage.setScene(scene);

@@ -23,9 +23,10 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
-use tracing::{error, info};
+use tonic::transport::{Identity, Server, ServerTlsConfig};
+use tracing::{error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, ServerConfig};
 use crate::db::Db;
 use crate::grpc::{StarGateService, StreamManager};
 use crate::logging::LogFile;
@@ -93,6 +94,26 @@ async fn run(args: Args, log_file: Option<LogFile>) -> anyhow::Result<()> {
         return create_user_interactive(&db).await;
     }
 
+    let mut grpc_server = Server::builder();
+    match load_tls(&cfg.server)? {
+        Some(tls) => {
+            grpc_server = grpc_server
+                .tls_config(tls)
+                .context("invalid TLS certificate or key")?;
+            info!("gRPC TLS enabled");
+        }
+        None => warn!(
+            "INSECURE: gRPC TLS is off, so passwords and SMS contents cross the network \
+             in cleartext; set server.tls_cert and server.tls_key"
+        ),
+    }
+    if cfg.sms.webhook_secret.is_empty() {
+        warn!(
+            "INSECURE: sms.webhook_secret is empty, so webhook signatures are not checked \
+             and anyone who can reach the webhook port can forge inbound SMS"
+        );
+    }
+
     let sms_out = Arc::new(OutboundClient::new(&cfg.sms)?);
     let streams = Arc::new(StreamManager::new());
     let service = StarGateService::new(db.clone(), streams.clone(), sms_out.clone());
@@ -126,7 +147,7 @@ async fn run(args: Args, log_file: Option<LogFile>) -> anyhow::Result<()> {
         .with_context(|| format!("failed to listen on gRPC address {grpc_addr}"))?;
     info!(addr = %cfg.server.grpc_addr, "gRPC server listening");
     let mut grpc_task = tokio::spawn(
-        tonic::transport::Server::builder()
+        grpc_server
             .add_service(StarGateCoreServer::new(service))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(grpc_listener),
@@ -220,6 +241,19 @@ fn listen_addr(addr: &str) -> String {
     } else {
         addr.to_string()
     }
+}
+
+/// Reads the configured TLS certificate and key; None if TLS is not configured.
+fn load_tls(cfg: &ServerConfig) -> anyhow::Result<Option<ServerTlsConfig>> {
+    if cfg.tls_cert.is_empty() && cfg.tls_key.is_empty() {
+        return Ok(None);
+    }
+    if cfg.tls_cert.is_empty() || cfg.tls_key.is_empty() {
+        bail!("server.tls_cert and server.tls_key must be set together");
+    }
+    let read = |path: &str| std::fs::read(path).with_context(|| format!("failed to read {path:?}"));
+    let identity = Identity::from_pem(read(&cfg.tls_cert)?, read(&cfg.tls_key)?);
+    Ok(Some(ServerTlsConfig::new().identity(identity)))
 }
 
 /// Tries the explicit path first, then falls back to config/config.yaml and config.yaml.
@@ -336,6 +370,14 @@ mod tests {
             norm(&["srv", "-h", "-x", "--config=a.yaml", "plain"]),
             ["srv", "-h", "-x", "--config=a.yaml", "plain"]
         );
+    }
+
+    #[test]
+    fn half_configured_tls_is_an_error() {
+        let mut cfg = ServerConfig::default();
+        assert!(load_tls(&cfg).unwrap().is_none());
+        cfg.tls_cert = "server.crt".to_string();
+        assert!(load_tls(&cfg).is_err());
     }
 
     #[test]

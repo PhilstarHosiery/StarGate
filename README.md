@@ -67,6 +67,21 @@ cp backend/config/config.example.yaml backend/config/config.yaml
 ```
 `config.yaml` is git-ignored. The server looks for `config/config.yaml` first, then falls back to `config.yaml` in the working directory.
 
+### TLS
+
+Without a certificate, gRPC runs in plaintext: passwords and SMS contents are readable on the LAN, and the server logs a warning at startup. To enable TLS, create a self-signed certificate for the address clients connect to (`HOST` in `GrpcClient.java`):
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout server.key -out server.crt \
+  -subj "/CN=stargate" -addext "subjectAltName=IP:192.168.0.30"
+```
+
+1. Copy `server.crt` to `client/src/main/resources/com/philstar/stargate/` and rebuild the client. The client then uses TLS and trusts only that certificate.
+2. Put both files on the server and set `server.tls_cert` and `server.tls_key` in `config.yaml`. Keep `server.key` private and out of git.
+
+Switch the server and all clients together: a TLS client cannot talk to a plaintext server, or the reverse. In Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`.
+
 ## First-time Setup
 
 Create the initial admin user (interactive prompt):

@@ -50,7 +50,7 @@ public class LoginController {
                     return null;
                 }
 
-                List<Group> groups = grpc.listGroups(resp.getUserId());
+                List<Group> groups = grpc.listGroups();
 
                 Platform.runLater(() -> {
                     AppState state = AppState.get();

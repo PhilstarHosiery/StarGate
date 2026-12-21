@@ -3,12 +3,14 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use chrono::Utc;
+use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
+use super::auth::{TokenStore, bearer_token};
 use super::streams::{InboxStream, StreamManager};
 use crate::db::{Db, DbError, format_timestamp};
-use crate::models::Session;
+use crate::models::{Contact, Session, User};
 use crate::password;
 use crate::pb;
 use crate::pb::star_gate_core_server::StarGateCore;
@@ -21,6 +23,7 @@ pub struct StarGateService {
     db: Db,
     streams: Arc<StreamManager>,
     sms_out: Arc<OutboundClient>,
+    tokens: TokenStore,
 }
 
 impl StarGateService {
@@ -29,16 +32,74 @@ impl StarGateService {
             db,
             streams,
             sms_out,
+            tokens: TokenStore::default(),
         }
     }
 
-    /// PermissionDenied unless the user has global access.
-    async fn require_global_access(&self, user_id: &str) -> Result<(), Status> {
-        match self.db.get_user_by_id(user_id).await {
-            Ok(Some(user)) if user.has_global_access => Ok(()),
-            Ok(_) => Err(Status::permission_denied("global access required")),
-            Err(e) => Err(internal("requireGlobalAccess", e)),
+    /// The user whose session token is on the request. Loaded from the database
+    /// every time, so permission changes and deletions apply immediately.
+    async fn authenticate(&self, metadata: &MetadataMap) -> Result<User, Status> {
+        let user_id = bearer_token(metadata)
+            .and_then(|token| self.tokens.validate(token))
+            .ok_or_else(|| Status::unauthenticated("not signed in or session expired"))?;
+        self.db
+            .get_user_by_id(&user_id)
+            .await
+            .map_err(|e| internal("authenticate", e))?
+            .ok_or_else(|| Status::unauthenticated("user no longer exists"))
+    }
+
+    /// Like `authenticate`, but PermissionDenied unless the user has global access.
+    async fn authenticate_admin(&self, metadata: &MetadataMap) -> Result<User, Status> {
+        let user = self.authenticate(metadata).await?;
+        if !user.has_global_access {
+            return Err(Status::permission_denied("global access required"));
         }
+        Ok(user)
+    }
+
+    /// Loads a contact the caller may see: any contact for global-access users,
+    /// otherwise only those in the caller's groups (never unassigned ones).
+    async fn accessible_contact(&self, caller: &User, phone: &str) -> Result<Contact, Status> {
+        let contact = self
+            .db
+            .get_contact_by_phone(phone)
+            .await
+            .map_err(|e| internal("accessible_contact", e))?;
+        if caller.has_global_access {
+            return contact.ok_or_else(|| Status::not_found("contact not found"));
+        }
+        // Same answer for missing contacts, so callers can't probe for numbers.
+        let denied = || Status::permission_denied("no access to this contact");
+        let contact = contact.ok_or_else(denied)?;
+        let group_id = contact.group_id.as_deref().ok_or_else(denied)?;
+        if !self
+            .db
+            .user_has_access(&caller.user_id, group_id)
+            .await
+            .map_err(|e| internal("accessible_contact", e))?
+        {
+            return Err(denied());
+        }
+        Ok(contact)
+    }
+
+    /// Loads a session, and its contact, that the caller may see.
+    async fn accessible_session(
+        &self,
+        caller: &User,
+        session_id: &str,
+    ) -> Result<(Session, Contact), Status> {
+        let session = self
+            .db
+            .get_session_by_id(session_id)
+            .await
+            .map_err(|e| internal("accessible_session", e))?
+            .ok_or_else(|| Status::not_found(format!("session {session_id:?} not found")))?;
+        let contact = self
+            .accessible_contact(caller, &session.contact_phone)
+            .await?;
+        Ok((session, contact))
     }
 
     /// Builds the wire session, resolving the contact's group and name.
@@ -115,12 +176,14 @@ impl StarGateCore for StarGateService {
             return failure("invalid credentials");
         }
 
+        let session_token = self.tokens.issue(&user.user_id);
         info!(user_id = %user.user_id, username = %user.username, "Login: success");
         Ok(Response::new(pb::LoginResponse {
             success: true,
             user_id: user.user_id,
             error_message: String::new(),
             has_global_access: user.has_global_access,
+            session_token,
         }))
     }
 
@@ -129,26 +192,25 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::ChangePasswordRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
+        let token = bearer_token(request.metadata()).map(str::to_string);
         let req = request.into_inner();
         if req.current_password.is_empty() || req.new_password.is_empty() {
             return Ok(Response::new(fail("current and new password are required")));
         }
-        let user = match self.db.get_user_by_id(&req.user_id).await {
-            Ok(Some(user)) => user,
-            Ok(None) => return Err(Status::not_found("user not found")),
-            Err(e) => return Err(internal("ChangePassword", e)),
-        };
-        if !password::verify(req.current_password, user.password_hash).await {
+        if !password::verify(req.current_password, caller.password_hash).await {
             return Ok(Response::new(fail("current password is incorrect")));
         }
         let hash = password::hash(req.new_password)
             .await
             .map_err(|e| internal("ChangePassword", e))?;
         self.db
-            .update_password_hash(&req.user_id, &hash)
+            .update_password_hash(&caller.user_id, &hash)
             .await
             .map_err(|e| internal("ChangePassword", e))?;
-        info!(user_id = %req.user_id, "ChangePassword: success");
+        // Sign out everywhere else, in case the old password was compromised.
+        self.tokens.revoke_user(&caller.user_id, token.as_deref());
+        info!(user_id = %caller.user_id, "ChangePassword: success");
         Ok(Response::new(ok()))
     }
 
@@ -157,21 +219,18 @@ impl StarGateCore for StarGateService {
     /// Registers the caller's stream; events flow until the client disconnects.
     async fn subscribe_to_inbox(
         &self,
-        request: Request<pb::User>,
+        request: Request<pb::Empty>,
     ) -> RpcResult<Self::SubscribeToInboxStream> {
-        let req = request.into_inner();
-        if req.user_id.is_empty() {
-            return Err(Status::invalid_argument("user_id is required"));
-        }
-        Ok(Response::new(self.streams.register(&req.user_id)))
+        let caller = self.authenticate(request.metadata()).await?;
+        Ok(Response::new(self.streams.register(&caller.user_id)))
     }
 
     /// All sessions the user has permission to see.
-    async fn get_sessions(&self, request: Request<pb::User>) -> RpcResult<pb::SessionsResponse> {
-        let req = request.into_inner();
+    async fn get_sessions(&self, request: Request<pb::Empty>) -> RpcResult<pb::SessionsResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
         let sessions = self
             .db
-            .get_sessions_by_user_access(&req.user_id)
+            .get_sessions_by_user_access(&caller.user_id)
             .await
             .map_err(|e| internal("GetSessions", e))?;
 
@@ -186,13 +245,9 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::SessionRequest>,
     ) -> RpcResult<pb::ChatSession> {
+        let caller = self.authenticate(request.metadata()).await?;
         let req = request.into_inner();
-        let session = self
-            .db
-            .get_session_by_id(&req.session_id)
-            .await
-            .map_err(|e| internal("GetSession", e))?
-            .ok_or_else(|| Status::not_found(format!("session {:?} not found", req.session_id)))?;
+        let (session, _) = self.accessible_session(&caller, &req.session_id).await?;
         Ok(Response::new(
             self.chat_session(session, "GetSession").await,
         ))
@@ -202,7 +257,9 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::SessionRequest>,
     ) -> RpcResult<pb::MessagesResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
         let req = request.into_inner();
+        self.accessible_session(&caller, &req.session_id).await?;
         let messages = self
             .db
             .get_messages_by_session(&req.session_id)
@@ -242,26 +299,15 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::ReplyRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
         let req = request.into_inner();
-        if req.session_id.is_empty() || req.message_text.is_empty() || req.user_id.is_empty() {
+        if req.session_id.is_empty() || req.message_text.is_empty() {
             return Ok(Response::new(fail(
-                "session_id, message_text and user_id are required",
+                "session_id and message_text are required",
             )));
         }
 
-        let session = match self.db.get_session_by_id(&req.session_id).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                return Ok(Response::new(fail(format!(
-                    "session {:?} not found",
-                    req.session_id
-                ))));
-            }
-            Err(e) => return Err(internal("SendReply", e)),
-        };
-        let Ok(Some(contact)) = self.db.get_contact_by_phone(&session.contact_phone).await else {
-            return Ok(Response::new(fail("contact not found")));
-        };
+        let (session, contact) = self.accessible_session(&caller, &req.session_id).await?;
 
         let now = Utc::now();
         self.db
@@ -269,7 +315,7 @@ impl StarGateCore for StarGateService {
                 &req.session_id,
                 "OUTBOUND",
                 &req.message_text,
-                Some(&req.user_id),
+                Some(&caller.user_id),
                 None,
                 now,
             )
@@ -298,14 +344,14 @@ impl StarGateCore for StarGateService {
             Ok(targets) => {
                 let others: Vec<String> = targets
                     .into_iter()
-                    .filter(|id| *id != req.user_id)
+                    .filter(|id| *id != caller.user_id)
                     .collect();
                 let event = pb::MessageEvent {
                     session_id: req.session_id.clone(),
                     message_text: req.message_text.clone(),
-                    sender_type: req.user_id.clone(),
+                    sender_type: caller.user_id.clone(),
                     timestamp: format_timestamp(now),
-                    sender_username: self.username(&req.user_id).await,
+                    sender_username: caller.username.clone(),
                 };
                 self.streams.broadcast(&event, &others);
             }
@@ -319,6 +365,7 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::RetireRequest>,
     ) -> RpcResult<pb::ChatSession> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
         if req.contact_phone.is_empty() {
             return Err(Status::invalid_argument("contact_phone is required"));
@@ -328,6 +375,7 @@ impl StarGateCore for StarGateService {
             .retire_contact(&req.contact_phone)
             .await
             .map_err(|e| internal("RetireContact", e))?;
+        info!(phone = %req.contact_phone, by = %caller.user_id, "RetireContact: success");
         Ok(Response::new(pb::ChatSession {
             session_id: session.session_id,
             contact_phone: session.contact_phone,
@@ -341,10 +389,12 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::RenameRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
         let req = request.into_inner();
         if req.contact_phone.is_empty() || req.name.is_empty() {
             return Ok(Response::new(fail("contact_phone and name are required")));
         }
+        self.accessible_contact(&caller, &req.contact_phone).await?;
         self.db
             .rename_contact(&req.contact_phone, &req.name)
             .await
@@ -357,6 +407,7 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::AssignRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
         if req.contact_phone.is_empty() || req.group_id.is_empty() {
             return Ok(Response::new(fail(
@@ -367,6 +418,8 @@ impl StarGateCore for StarGateService {
             .assign_contact(&req.contact_phone, &req.group_id)
             .await
             .map_err(|e| internal("AssignContact", e))?;
+
+        info!(phone = %req.contact_phone, group_id = %req.group_id, by = %caller.user_id, "AssignContact: success");
 
         let session = match self.db.get_open_session_by_phone(&req.contact_phone).await {
             Ok(session) => session,
@@ -397,11 +450,11 @@ impl StarGateCore for StarGateService {
     }
 
     /// Groups accessible to the user (all of them for HR).
-    async fn list_groups(&self, request: Request<pb::User>) -> RpcResult<pb::GroupsResponse> {
-        let req = request.into_inner();
+    async fn list_groups(&self, request: Request<pb::Empty>) -> RpcResult<pb::GroupsResponse> {
+        let caller = self.authenticate(request.metadata()).await?;
         let groups = self
             .db
-            .list_groups_for_user(&req.user_id)
+            .list_groups_for_user(&caller.user_id)
             .await
             .map_err(|e| internal("ListGroups", e))?;
         Ok(Response::new(pb::GroupsResponse {
@@ -420,6 +473,7 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::CreateSessionRequest>,
     ) -> RpcResult<pb::ChatSession> {
+        let caller = self.authenticate(request.metadata()).await?;
         let req = request.into_inner();
         if req.phone_number.is_empty() || req.group_id.is_empty() {
             return Err(Status::invalid_argument(
@@ -428,7 +482,7 @@ impl StarGateCore for StarGateService {
         }
         let allowed = self
             .db
-            .user_has_access(&req.requesting_user_id, &req.group_id)
+            .user_has_access(&caller.user_id, &req.group_id)
             .await
             .map_err(|e| internal("CreateSession: UserHasAccess", e))?;
         if !allowed {
@@ -461,9 +515,8 @@ impl StarGateCore for StarGateService {
     // Admin RPCs — require global access
     // -------------------------------------------------------------------------
 
-    async fn list_users(&self, request: Request<pb::User>) -> RpcResult<pb::UsersResponse> {
-        let req = request.into_inner();
-        self.require_global_access(&req.user_id).await?;
+    async fn list_users(&self, request: Request<pb::Empty>) -> RpcResult<pb::UsersResponse> {
+        self.authenticate_admin(request.metadata()).await?;
         let users = self
             .db
             .list_users_with_groups()
@@ -486,8 +539,8 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::CreateUserRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
         if req.username.is_empty() || req.password.is_empty() {
             return Ok(Response::new(fail("username and password are required")));
         }
@@ -502,7 +555,7 @@ impl StarGateCore for StarGateService {
             error!(err = %e, "CreateUser: db error");
             return Ok(Response::new(fail(format!("could not create user: {e}"))));
         }
-        info!(username = %req.username, by = %req.requesting_user_id, "admin: CreateUser");
+        info!(username = %req.username, by = %caller.user_id, "admin: CreateUser");
         Ok(Response::new(ok()))
     }
 
@@ -510,22 +563,23 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::DeleteUserRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
-        if req.user_id == req.requesting_user_id {
+        if req.user_id == caller.user_id {
             return Ok(Response::new(fail("cannot delete your own account")));
         }
         self.db
             .delete_user(&req.user_id)
             .await
             .map_err(|e| internal("DeleteUser", e))?;
-        info!(user_id = %req.user_id, by = %req.requesting_user_id, "admin: DeleteUser");
+        self.tokens.revoke_user(&req.user_id, None);
+        info!(user_id = %req.user_id, by = %caller.user_id, "admin: DeleteUser");
         Ok(Response::new(ok()))
     }
 
     async fn create_group(&self, request: Request<pb::CreateGroupRequest>) -> RpcResult<pb::Group> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
         if req.name.is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
@@ -534,7 +588,7 @@ impl StarGateCore for StarGateService {
             .create_group(&req.name)
             .await
             .map_err(|e| internal("CreateGroup", e))?;
-        info!(name = %req.name, by = %req.requesting_user_id, "admin: CreateGroup");
+        info!(name = %req.name, by = %caller.user_id, "admin: CreateGroup");
         Ok(Response::new(pb::Group {
             id: group.group_id,
             name: group.group_name,
@@ -545,8 +599,8 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::RenameGroupRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
         if req.group_id.is_empty() || req.new_name.is_empty() {
             return Ok(Response::new(fail("group_id and new_name are required")));
         }
@@ -554,7 +608,7 @@ impl StarGateCore for StarGateService {
             .rename_group(&req.group_id, &req.new_name)
             .await
             .map_err(|e| internal("RenameGroup", e))?;
-        info!(group_id = %req.group_id, new_name = %req.new_name, by = %req.requesting_user_id, "admin: RenameGroup");
+        info!(group_id = %req.group_id, new_name = %req.new_name, by = %caller.user_id, "admin: RenameGroup");
         Ok(Response::new(ok()))
     }
 
@@ -562,13 +616,13 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::DeleteGroupRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
         if let Err(e) = self.db.delete_group(&req.group_id).await {
             error!(err = %e, "DeleteGroup: db error");
             return Ok(Response::new(fail(e.to_string())));
         }
-        info!(group_id = %req.group_id, by = %req.requesting_user_id, "admin: DeleteGroup");
+        info!(group_id = %req.group_id, by = %caller.user_id, "admin: DeleteGroup");
         Ok(Response::new(ok()))
     }
 
@@ -576,13 +630,245 @@ impl StarGateCore for StarGateService {
         &self,
         request: Request<pb::SetPermissionsRequest>,
     ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
         let req = request.into_inner();
-        self.require_global_access(&req.requesting_user_id).await?;
         self.db
             .set_user_permissions(&req.user_id, &req.group_ids, req.has_global_access)
             .await
             .map_err(|e| internal("SetUserPermissions", e))?;
-        info!(user_id = %req.user_id, by = %req.requesting_user_id, "admin: SetUserPermissions");
+        info!(user_id = %req.user_id, by = %caller.user_id, "admin: SetUserPermissions");
         Ok(Response::new(ok()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SmsConfig;
+    use tonic::Code;
+
+    const WELDER: &str = "+639170000001"; // contact in Welding
+    const UNKNOWN: &str = "+639170000002"; // contact with no group
+
+    struct Fixture {
+        svc: StarGateService,
+        hr: String,         // tokens
+        welding: String,    // supervisor with access to Welding
+        logistics: String,  // supervisor with access to Logistics
+        welding_id: String, // group
+        welder_session: String,
+        unknown_session: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let db = Db::open_in_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        let welding = db.create_group("Welding").await.unwrap().group_id;
+        let logistics = db.create_group("Logistics").await.unwrap().group_id;
+        let hr = db.create_user("hr", "x", true).await.unwrap();
+        let w = db.create_user("w", "x", false).await.unwrap();
+        let l = db.create_user("l", "x", false).await.unwrap();
+        db.set_user_permissions(&w, std::slice::from_ref(&welding), false)
+            .await
+            .unwrap();
+        db.set_user_permissions(&l, std::slice::from_ref(&logistics), false)
+            .await
+            .unwrap();
+        let welder_session = db
+            .start_outbound_session(WELDER, &welding, "Juan")
+            .await
+            .unwrap()
+            .session_id;
+        db.create_contact(UNKNOWN, 1).await.unwrap();
+        let unknown_session = db.create_session(UNKNOWN).await.unwrap().session_id;
+
+        let sms = OutboundClient::new(&SmsConfig::default()).unwrap();
+        let svc = StarGateService::new(db, Arc::new(StreamManager::new()), Arc::new(sms));
+        Fixture {
+            hr: svc.tokens.issue(&hr),
+            welding: svc.tokens.issue(&w),
+            logistics: svc.tokens.issue(&l),
+            welding_id: welding,
+            welder_session,
+            unknown_session,
+            svc,
+        }
+    }
+
+    fn req<T>(token: &str, body: T) -> Request<T> {
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    }
+
+    fn code<T>(result: RpcResult<T>) -> Code {
+        result.err().map_or(Code::Ok, |status| status.code())
+    }
+
+    fn session(id: &str) -> pb::SessionRequest {
+        pb::SessionRequest {
+            session_id: id.to_string(),
+        }
+    }
+
+    fn rename(phone: &str) -> pb::RenameRequest {
+        pb::RenameRequest {
+            contact_phone: phone.to_string(),
+            name: "Pedro".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_rpc_but_login_requires_a_token() {
+        let f = fixture().await;
+        macro_rules! check {
+            ($($rpc:ident),* $(,)?) => {$(
+                let status = f.svc.$rpc(Request::new(Default::default())).await;
+                assert_eq!(code(status), Code::Unauthenticated, stringify!($rpc));
+                let status = f.svc.$rpc(req("bogus", Default::default())).await;
+                assert_eq!(code(status), Code::Unauthenticated, stringify!($rpc));
+            )*};
+        }
+        check!(
+            change_password,
+            subscribe_to_inbox,
+            get_sessions,
+            get_session,
+            get_messages,
+            send_reply,
+            retire_contact,
+            rename_contact,
+            assign_contact,
+            list_groups,
+            create_session,
+            list_users,
+            create_user,
+            delete_user,
+            create_group,
+            rename_group,
+            delete_group,
+            set_user_permissions,
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_rpcs_require_global_access() {
+        let f = fixture().await;
+        macro_rules! check {
+            ($($rpc:ident),* $(,)?) => {$(
+                let status = f.svc.$rpc(req(&f.welding, Default::default())).await;
+                assert_eq!(code(status), Code::PermissionDenied, stringify!($rpc));
+            )*};
+        }
+        check!(
+            retire_contact,
+            assign_contact,
+            list_users,
+            create_user,
+            delete_user,
+            create_group,
+            rename_group,
+            delete_group,
+            set_user_permissions,
+        );
+        let assign = pb::AssignRequest {
+            contact_phone: UNKNOWN.to_string(),
+            group_id: f.welding_id.clone(),
+        };
+        assert_eq!(
+            code(f.svc.assign_contact(req(&f.hr, assign)).await),
+            Code::Ok
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_are_visible_only_through_the_contacts_group() {
+        let f = fixture().await;
+        for (token, id, want) in [
+            (&f.welding, &f.welder_session, Code::Ok),
+            (&f.logistics, &f.welder_session, Code::PermissionDenied),
+            (&f.welding, &f.unknown_session, Code::PermissionDenied),
+            (&f.hr, &f.welder_session, Code::Ok),
+            (&f.hr, &f.unknown_session, Code::Ok),
+        ] {
+            assert_eq!(code(f.svc.get_session(req(token, session(id))).await), want);
+            assert_eq!(
+                code(f.svc.get_messages(req(token, session(id))).await),
+                want
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_reply_is_not_stored() {
+        let f = fixture().await;
+        let reply = pb::ReplyRequest {
+            session_id: f.welder_session.clone(),
+            message_text: "hi".to_string(),
+        };
+        assert_eq!(
+            code(f.svc.send_reply(req(&f.logistics, reply)).await),
+            Code::PermissionDenied
+        );
+        let stored = f.svc.db.get_messages_by_session(&f.welder_session).await;
+        assert!(stored.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_requires_access_to_the_contact() {
+        let f = fixture().await;
+        for (token, phone, want) in [
+            (&f.welding, WELDER, Code::Ok),
+            (&f.logistics, WELDER, Code::PermissionDenied),
+            (&f.welding, UNKNOWN, Code::PermissionDenied),
+            (&f.welding, "+630000000000", Code::PermissionDenied),
+            (&f.hr, UNKNOWN, Code::Ok),
+            (&f.hr, "+630000000000", Code::NotFound),
+        ] {
+            assert_eq!(
+                code(f.svc.rename_contact(req(token, rename(phone))).await),
+                want
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_token_works_and_password_change_revokes_others() {
+        let f = fixture().await;
+        let hash = password::hash("old".to_string()).await.unwrap();
+        f.svc.db.create_user("u", &hash, false).await.unwrap();
+        let login = || async {
+            let login = pb::LoginRequest {
+                username: "u".to_string(),
+                password: "old".to_string(),
+            };
+            let resp = f.svc.login(Request::new(login)).await.unwrap();
+            resp.into_inner().session_token
+        };
+        let (current, other) = (login().await, login().await);
+
+        let change = pb::ChangePasswordRequest {
+            current_password: "old".to_string(),
+            new_password: "new".to_string(),
+        };
+        let resp = f.svc.change_password(req(&current, change)).await.unwrap();
+        assert!(resp.into_inner().success);
+        let groups = |token: String| f.svc.list_groups(req(&token, pb::Empty {}));
+        assert_eq!(code(groups(current).await), Code::Ok);
+        assert_eq!(code(groups(other).await), Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn deleted_user_is_signed_out() {
+        let f = fixture().await;
+        let id = f.svc.tokens.validate(&f.welding).unwrap();
+        let delete = pb::DeleteUserRequest { user_id: id };
+        assert_eq!(code(f.svc.delete_user(req(&f.hr, delete)).await), Code::Ok);
+        assert_eq!(
+            code(f.svc.get_sessions(req(&f.welding, pb::Empty {})).await),
+            Code::Unauthenticated
+        );
     }
 }

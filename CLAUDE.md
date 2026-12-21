@@ -59,7 +59,7 @@ Defined in `proto/stargate.proto`. The service is `StarGateCoreServer`.
 
 | RPC | Type | Description |
 |-----|------|-------------|
-| `Login` | Unary | Validate credentials, return user info |
+| `Login` | Unary | Validate credentials, return user info and a session token |
 | `ChangePassword` | Unary | Verify current password, set new hash |
 | `SubscribeToInbox` | Server-streaming | Persistent stream for real-time `MessageEvent` pushes |
 | `GetSessions` | Unary | All sessions the caller has access to |
@@ -79,4 +79,4 @@ Defined in `proto/stargate.proto`. The service is `StarGateCoreServer`.
 | `DeleteGroup` | Unary | Admin: remove a group (must be empty) |
 | `SetUserPermissions` | Unary | Admin: set global flag and group memberships atomically |
 
-All admin RPCs require `has_global_access = true`; the server enforces this via `requireGlobalAccess()`.
+`Login` returns a `session_token`; every other RPC must send it as `authorization: Bearer <token>` metadata, and the server derives the caller from it. All admin RPCs, plus `AssignContact` and `RetireContact`, require `has_global_access = true`; the server enforces this via `authenticate_admin()`. RPCs on a session or contact require access to that contact's group.

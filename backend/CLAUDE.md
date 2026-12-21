@@ -61,6 +61,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 | `src/db.rs` | All database queries (sqlx/SQLite); runs embedded `migrations/*.sql` on startup |
 | `src/password.rs` | bcrypt hash/verify on the blocking pool (cost 10) |
 | `src/grpc/server.rs` | Implements every RPC (`StarGateCore` trait) |
+| `src/grpc/auth.rs` | `TokenStore` — session tokens issued by `Login` |
 | `src/grpc/streams.rs` | `StreamManager` — thread-safe map of active `SubscribeToInbox` streams |
 | `src/sms/webhook.rs` | HTTP router: inbound SMS webhook + `/healthz` |
 | `src/sms/outbound.rs` | Sends outbound SMS / registers the webhook via the SMS Gate REST API |
@@ -76,7 +77,9 @@ Each user has at most one stream; a new subscription for the same user replaces 
 
 ### Access control
 
-`user_has_access(user_id, group_id)` in `db.rs` is the single gate. A user passes if they appear in `user_groups` for that group **or** `has_global_access = true`. Admin RPCs go through `require_global_access()`.
+Every RPC except `Login` must start with `authenticate()` (or `authenticate_admin()` for global-access-only RPCs), which resolves the caller from the `authorization: Bearer` session token. Never take the caller's identity from the request body. Tokens live in memory: they expire after 24 h idle and on server restart, password change (other sessions) or user deletion.
+
+RPCs that touch a contact or session load it through `accessible_contact()` / `accessible_session()`. The underlying gate is `user_has_access(user_id, group_id)` in `db.rs`: A user passes if they appear in `user_groups` for that group **or** `has_global_access = true`. Contacts with no group are visible to global-access users only.
 
 ### Deduplication
 
@@ -122,6 +125,8 @@ Copy `config/config.example.yaml` → `config/config.yaml`. Key fields:
 server:
   grpc_addr: ":50051"
   webhook_addr: ":8080"
+  tls_cert: ""                       # PEM cert + key for gRPC TLS; empty = plaintext (logs a warning)
+  tls_key: ""
 database:
   path: "stargate.db"
 sms:
@@ -129,7 +134,7 @@ sms:
   username: ""                       # Local Mode basic auth (SMS Gate → Settings → Local Server)
   password: ""
   api_key: ""                        # Cloud Mode bearer token — leave empty for Local Mode
-  webhook_secret: ""                 # HMAC-SHA256 signing key from SMS Gate settings
+  webhook_secret: ""                 # HMAC-SHA256 signing key from SMS Gate settings; empty = unverified (logs a warning)
   webhook_url: "https://your-server/webhook"  # Externally-accessible URL SMS Gate will POST to
 ```
 

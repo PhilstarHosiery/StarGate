@@ -1,6 +1,9 @@
 server:
   grpc_addr: ":50051"
   webhook_addr: ":8080"
+  # TLS for the gRPC port (see "TLS" in README.md). Empty = passwords and SMS sent in cleartext.
+  tls_cert: ""                         # PEM certificate, e.g. "config/server.crt"
+  tls_key: ""                          # PEM private key, e.g. "config/server.key"
 
 database:
   path: "stargate.db"

@@ -13,3 +13,6 @@ backend/config/config.yaml
 
 # Proto toolchain binaries
 bin/
+
+# TLS private keys
+*.key
