@@ -29,6 +29,7 @@ import javafx.util.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -78,6 +79,11 @@ public class MainController {
     private int latestLoad;
     private boolean loadingMessages;
     private boolean scrollAfterLoad;
+
+    /** Messages older than this go into the chat by time, not at the end. */
+    private static final java.time.Duration LATE = java.time.Duration.ofMinutes(2);
+    /** Messages older than this neither notify nor move their conversation to the top. */
+    private static final java.time.Duration OLD = java.time.Duration.ofDays(1);
 
     /** The session list is being modified, so selection changes are not the user's. */
     private boolean updatingSessions;
@@ -420,6 +426,15 @@ public class MainController {
         }
     }
 
+    /** How long ago the message was received; zero if unknown. */
+    private static java.time.Duration ageOf(MessageEvent event) {
+        try {
+            return java.time.Duration.between(Instant.parse(event.getTimestamp()), Instant.now());
+        } catch (DateTimeParseException e) {
+            return java.time.Duration.ZERO;
+        }
+    }
+
     private void handleEvent(MessageEvent event) {
         AppState state = AppState.get();
 
@@ -428,8 +443,15 @@ public class MainController {
             return;
         }
 
+        // Late texts were retried or resent from the phone's inbox.
+        java.time.Duration age = ageOf(event);
+        boolean late = age.compareTo(LATE) > 0;
+        boolean old  = age.compareTo(OLD) > 0;
+
         // "system" events (from AssignContact) carry no message text; skip display.
-        if (!event.getMessageText().isEmpty()) {
+        if (late && isSelected(event.getSessionId())) {
+            loadMessages(event.getSessionId(), !old); // it may belong further up
+        } else if (!event.getMessageText().isEmpty()) {
             showNewMessage(event.getSessionId(), () -> {
                 boolean inbound = "Contact".equals(event.getSenderType());
                 String dir = inbound ? "INBOUND" : "OUTBOUND";
@@ -438,9 +460,12 @@ public class MainController {
                           inbound ? "" : event.getSenderUsername(), "");
             });
 
+        }
+
+        if (!event.getMessageText().isEmpty()) {
             // Notify for inbound messages and messages from other users (not my own sends).
             boolean isMine = state.getUserId().equals(event.getSenderType());
-            if (!isMine) {
+            if (!isMine && !old) {
                 String phone = state.getSessions().stream()
                         .filter(s -> s.getSessionId().equals(event.getSessionId()))
                         .map(s -> s.getContactPhone())
@@ -469,7 +494,7 @@ public class MainController {
             };
             task.setOnSucceeded(e -> changeSessions(() -> state.replaceOrAddSession(task.getValue())));
             bg(task);
-        } else {
+        } else if (!old) {
             state.getSessions().stream()
                     .filter(s -> s.getSessionId().equals(event.getSessionId()))
                     .findFirst()

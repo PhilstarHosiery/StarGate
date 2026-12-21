@@ -58,6 +58,11 @@ service StarGateCore {
   rpc RenameGroup(RenameGroupRequest) returns (ActionResponse);
   rpc DeleteGroup(DeleteGroupRequest) returns (ActionResponse);
   rpc SetUserPermissions(SetPermissionsRequest) returns (ActionResponse);
+
+  // Ask the gateway phone to send us the texts in its inbox again, to recover
+  // missed ones. Returns once the phone has accepted; the texts then arrive as
+  // ordinary MessageEvents with their original timestamps.
+  rpc ResendInbox(ResendInboxRequest) returns (ActionResponse);
 }
 
 // -----------------------------------------------------------------------------
@@ -235,6 +240,11 @@ message ChangePasswordRequest {
   reserved 1;
   string current_password = 2;
   string new_password     = 3;
+}
+
+message ResendInboxRequest {
+  string since = 1;  // ISO 8601
+  string until = 2;  // ISO 8601
 }
 
 message SetPermissionsRequest {

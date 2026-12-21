@@ -16,6 +16,9 @@ import javafx.scene.control.*;
 import javafx.scene.control.cell.CheckBoxListCell;
 import javafx.util.StringConverter;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +43,12 @@ public class AdminController {
     @FXML private ListView<UserInfo>            permUsersList;
     @FXML private CheckBox                      permGlobalCheck;
     @FXML private ListView<Group>               permGroupsList;
+
+    // Missed Texts tab
+    @FXML private DatePicker                    resendFrom;
+    @FXML private DatePicker                    resendTo;
+    @FXML private Button                        resendButton;
+    @FXML private Label                         resendStatus;
 
     private final ObservableList<Group>    groups = FXCollections.observableArrayList();
     private final ObservableList<UserInfo> users  = FXCollections.observableArrayList();
@@ -87,6 +96,9 @@ public class AdminController {
                 permGroupsList.refresh();
             }
         });
+
+        resendFrom.setValue(LocalDate.now());
+        resendTo.setValue(LocalDate.now());
 
         loadData();
     }
@@ -309,6 +321,43 @@ public class AdminController {
             }
         });
         task.setOnFailed(e -> showError("Failed to save permissions."));
+        bg(task);
+    }
+
+    // -------------------------------------------------------------------------
+    // Missed Texts
+    // -------------------------------------------------------------------------
+
+    @FXML
+    private void onResendInbox() {
+        LocalDate from = resendFrom.getValue();
+        LocalDate to   = resendTo.getValue();
+        if (from == null || to == null) { showError("Choose both dates."); return; }
+        if (from.isAfter(to)) { showError("\"From\" must not be after \"To\"."); return; }
+
+        // Whole days, including the last one.
+        Instant since = from.atStartOfDay(ZoneId.systemDefault()).toInstant();
+        Instant until = to.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant();
+
+        AppState state = AppState.get();
+        Task<ActionResponse> task = new Task<>() {
+            @Override protected ActionResponse call() {
+                return state.getGrpc().resendInbox(since, until);
+            }
+        };
+        resendButton.setDisable(true);
+        resendStatus.setText("Asking the phone…");
+        task.setOnSucceeded(e -> {
+            resendButton.setDisable(false);
+            ActionResponse resp = task.getValue();
+            resendStatus.setText(resp.getSuccess()
+                    ? "The phone is resending its texts. Missing ones will appear in their conversations."
+                    : resp.getErrorMessage());
+        });
+        task.setOnFailed(e -> {
+            resendButton.setDisable(false);
+            resendStatus.setText("Failed: " + task.getException().getMessage());
+        });
         bg(task);
     }
 

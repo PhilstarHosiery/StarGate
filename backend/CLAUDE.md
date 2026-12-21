@@ -88,6 +88,8 @@ RPCs that touch a contact or session load it through `accessible_contact()` / `a
 
 `create_message()` accepts an optional `gateway_message_id`. SMS Gate's ID is only a 32-bit hash and not unique across messages, so the unique index covers `(gateway_message_id, text)`; duplicate webhook deliveries are silently ignored with an `INSERT OR IGNORE`.
 
+`ResendInbox` (Admin Panel → Missed Texts) makes SMS Gate emit `sms:received` again for the phone's inbox. SMS Gate gives those a different ID from the original webhook, so inbound messages more than 2 minutes old are also skipped if `has_inbound_copy()` finds the same number and text within 2 minutes. SMS Gate versions newer than 1.55.1 may skip texts they have already processed.
+
 ### Database notes
 
 - Foreign keys are enforced on every pooled connection. `retire_contact` uses `PRAGMA defer_foreign_keys` because it re-points sessions before renaming the contact.

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::json;
@@ -10,6 +11,9 @@ use serde_json::json;
 use crate::config::SmsConfig;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The phone reads its whole inbox for the period before it answers.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Webhooks to register: (id, event). SMS Gate allows one event per webhook.
 const WEBHOOKS: &[(&str, &str)] = &[
@@ -111,6 +115,25 @@ impl OutboundClient {
             .await
             .context("sms: send")?;
         check_status(resp).await.context("sms: send")
+    }
+
+    /// Asks SMS Gate to emit `sms:received` again for every SMS in the phone's
+    /// inbox from that period.
+    pub async fn export_inbox(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        // SMS Gate requires milliseconds.
+        let format = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let resp = self
+            .post("/messages/inbox/export")
+            .timeout(EXPORT_TIMEOUT)
+            .json(&json!({ "since": format(since), "until": format(until) }))
+            .send()
+            .await
+            .context("sms: export inbox")?;
+        check_status(resp).await.context("sms: export inbox")
     }
 }
 

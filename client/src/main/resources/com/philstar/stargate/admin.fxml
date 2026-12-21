@@ -102,6 +102,28 @@
                 </HBox>
             </Tab>
 
+            <!-- ============================================================ -->
+            <!-- Missed Texts                                                  -->
+            <!-- ============================================================ -->
+            <Tab text="Missed Texts">
+                <VBox spacing="12">
+                    <padding><Insets top="16" right="16" bottom="16" left="16"/></padding>
+
+                    <Label wrapText="true"
+                           text="Ask the gateway phone to send its texts from these days again. Texts already in StarGate are skipped. Only texts still in the phone's inbox can be recovered."/>
+
+                    <HBox spacing="8" alignment="CENTER_LEFT">
+                        <Label text="From"/>
+                        <DatePicker fx:id="resendFrom" prefWidth="140"/>
+                        <Label text="To"/>
+                        <DatePicker fx:id="resendTo" prefWidth="140"/>
+                        <Button fx:id="resendButton" text="Resend from Phone" onAction="#onResendInbox"/>
+                    </HBox>
+
+                    <Label fx:id="resendStatus" wrapText="true"/>
+                </VBox>
+            </Tab>
+
         </TabPane>
     </center>
 

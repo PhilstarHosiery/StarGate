@@ -7,12 +7,13 @@ import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class GrpcClient {
 
-    private static final String HOST = "192.168.0.30";
+    private static final String HOST = "stargate.local.philstar.biz";
     private static final int PORT = 50051;
 
     /**
@@ -209,6 +210,14 @@ public class GrpcClient {
                 .setUserId(userId)
                 .setHasGlobalAccess(hasGlobalAccess)
                 .addAllGroupIds(groupIds)
+                .build());
+    }
+
+    /** Asks the gateway phone to send its inbox for this period again. */
+    public ActionResponse resendInbox(Instant since, Instant until) {
+        return blocking.resendInbox(ResendInboxRequest.newBuilder()
+                .setSince(since.toString())
+                .setUntil(until.toString())
                 .build());
     }
 

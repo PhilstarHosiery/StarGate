@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use crate::models::{Contact, Group, Message, Session, User, UserWithGroups};
@@ -420,6 +420,35 @@ impl Db {
             return Ok(None); // duplicate — already processed
         }
         Ok(Some(message_id))
+    }
+
+    /// True if an inbound message with this text, received from this number
+    /// within `window` of `received_at`, is already stored. Conversations archived
+    /// by `retire_contact` count too.
+    pub async fn has_inbound_copy(
+        &self,
+        phone: &str,
+        text: &str,
+        received_at: DateTime<Utc>,
+        window: TimeDelta,
+    ) -> Result<bool> {
+        // strftime also reads legacy timestamps.
+        let found = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM messages m
+               JOIN sessions s ON s.session_id = m.session_id
+               WHERE (s.contact_phone = ?1
+                      OR substr(s.contact_phone, 1, length(?1) + 4) = ?1 || '-old')
+                 AND m.direction = 'INBOUND' AND m.text = ?2
+                 AND abs(CAST(strftime('%s', m.timestamp) AS INTEGER) - ?3) <= ?4)",
+        )
+        .bind(phone)
+        .bind(text)
+        .bind(received_at.timestamp())
+        .bind(window.num_seconds())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(found)
     }
 
     /// Records the outcome of handing a message to the gateway: "SENT" or
@@ -916,6 +945,38 @@ mod tests {
                 .unwrap();
             assert!(stored.is_some(), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn inbound_copies_are_found_by_number_text_and_time() {
+        let db = test_db().await;
+        let phone = "+639170000000";
+        let (_, session) = db.resolve_inbound(phone, 1).await.unwrap();
+        let at = parse_timestamp("2026-04-01 10:00:00");
+        db.create_message(&session.session_id, "INBOUND", "hi", None, Some("gw-1"), at)
+            .await
+            .unwrap();
+        let copy = async |phone: &str, text: &str, secs: i64| {
+            let at = at + TimeDelta::seconds(secs);
+            db.has_inbound_copy(phone, text, at, TimeDelta::minutes(2))
+                .await
+                .unwrap()
+        };
+        assert!(copy(phone, "hi", 0).await);
+        assert!(copy(phone, "hi", 120).await);
+        assert!(copy(phone, "hi", -120).await);
+        assert!(!copy(phone, "hi", 121).await);
+        assert!(!copy(phone, "hello", 0).await);
+        assert!(!copy("+639170000001", "hi", 0).await);
+
+        sqlx::query("UPDATE messages SET timestamp = '2026-04-01 10:00:00'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(copy(phone, "hi", 5).await, "legacy timestamp");
+
+        db.retire_contact(phone).await.unwrap();
+        assert!(copy(phone, "hi", 5).await, "archived conversation");
     }
 
     #[tokio::test]

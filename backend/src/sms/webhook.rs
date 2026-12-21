@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{any, post};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
@@ -20,6 +20,12 @@ use crate::phone;
 
 /// Webhooks whose X-Timestamp is further than this from now are rejected.
 const MAX_CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+/// Inbound SMS older than this are retries or were resent from the phone's inbox.
+/// SMS Gate gives a resent SMS a new ID, because it uses the time the phone got
+/// it rather than the time the network did, so those are matched on number, text
+/// and a time within this window instead.
+const LATE: TimeDelta = TimeDelta::minutes(2);
 
 #[derive(Clone)]
 struct WebhookState {
@@ -164,6 +170,23 @@ async fn handle_received(st: &WebhookState, payload: SmsGatePayload) -> Reply {
         .unwrap_or_else(Utc::now);
 
     let gateway_id = payload.message_id.filter(|id| !id.is_empty());
+    if Utc::now() - received_at > LATE {
+        match st
+            .db
+            .has_inbound_copy(&phone, &message, received_at, LATE)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                info!(gateway_id = ?gateway_id, "webhook: resent message already stored");
+                return OK;
+            }
+            Err(e) => {
+                error!(err = %e, "webhook: HasInboundCopy failed");
+                return INTERNAL;
+            }
+        }
+    }
     let stored = st
         .db
         .create_message(
@@ -327,6 +350,41 @@ mod tests {
         ] {
             assert_eq!(contact_phone(&db, sender.to_string()).await.unwrap(), want);
         }
+    }
+
+    #[tokio::test]
+    async fn resent_sms_are_stored_once_but_quick_repeats_are_kept() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        let state = WebhookState {
+            db: db.clone(),
+            streams: Arc::new(StreamManager::new()),
+            secret: "".into(),
+        };
+        let now = Utc::now();
+        let old = now - TimeDelta::days(30);
+        for (id, text, at) in [
+            ("a", "old", old),
+            ("b", "old", old + TimeDelta::seconds(4)), // same SMS, resent
+            ("c", "old", old + TimeDelta::hours(1)),
+            ("d", "ok", now),
+            ("e", "ok", now + TimeDelta::seconds(1)), // sent twice
+        ] {
+            let body = format!(
+                r#"{{"event":"sms:received","payload":{{"messageId":"{id}","sender":"+639170000000",
+                    "message":"{text}","simNumber":1,"receivedAt":"{}"}}}}"#,
+                at.to_rfc3339()
+            );
+            let reply = handle_webhook(State(state.clone()), HeaderMap::new(), body.into()).await;
+            assert_eq!(reply, OK);
+        }
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
+        let messages = db
+            .get_messages_by_session(&session.session_id)
+            .await
+            .unwrap();
+        let texts: Vec<_> = messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["old", "old", "ok", "ok"]);
     }
 
     #[tokio::test]

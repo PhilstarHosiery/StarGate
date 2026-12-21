@@ -79,5 +79,6 @@ Defined in `proto/stargate.proto`. The service is `StarGateCore`.
 | `RenameGroup` | Unary | Admin: rename a group |
 | `DeleteGroup` | Unary | Admin: remove a group (must be empty) |
 | `SetUserPermissions` | Unary | Admin: set global flag and group memberships atomically |
+| `ResendInbox` | Unary | Admin: have the gateway phone resend its inbox for a period, to recover missed texts |
 
 `Login` returns a `session_token`; every other RPC must send it as `authorization: Bearer <token>` metadata, and the server derives the caller from it. All admin RPCs, plus `AssignContact` and `RetireContact`, require `has_global_access = true`; the server enforces this via `authenticate_admin()`. RPCs on a session or contact require access to that contact's group.

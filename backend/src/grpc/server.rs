@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
@@ -643,6 +643,32 @@ impl StarGateCore for StarGateService {
         Ok(Response::new(ok()))
     }
 
+    async fn resend_inbox(
+        &self,
+        request: Request<pb::ResendInboxRequest>,
+    ) -> RpcResult<pb::ActionResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
+        let req = request.into_inner();
+        let parse = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|t| t.with_timezone(&Utc))
+                .map_err(|_| Status::invalid_argument("since and until must be ISO 8601 times"))
+        };
+        let (since, until) = (parse(&req.since)?, parse(&req.until)?);
+        if since >= until {
+            return Ok(Response::new(fail("The start must be before the end.")));
+        }
+        if let Err(e) = self.sms_out.export_inbox(since, until).await {
+            error!(err = %format!("{e:#}"), "ResendInbox: gateway error");
+            return Ok(Response::new(fail(
+                "The gateway phone did not confirm. Check that it is online and SMS Gate is \
+                 running. Texts may still arrive; trying again is safe.",
+            )));
+        }
+        info!(%since, %until, by = %caller.user_id, "admin: ResendInbox");
+        Ok(Response::new(ok()))
+    }
+
     async fn set_user_permissions(
         &self,
         request: Request<pb::SetPermissionsRequest>,
@@ -984,6 +1010,29 @@ mod tests {
         let groups = |token: String| f.svc.list_groups(req(&token, pb::Empty {}));
         assert_eq!(code(groups(current).await), Code::Ok);
         assert_eq!(code(groups(other).await), Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn resend_inbox_is_for_admins_and_checks_the_period() {
+        let f = fixture().await;
+        let resend = async |token: &str, since: &str, until: &str| {
+            let period = pb::ResendInboxRequest {
+                since: since.to_string(),
+                until: until.to_string(),
+            };
+            f.svc.resend_inbox(req(token, period)).await
+        };
+        let (day1, day2) = ("2026-04-01T00:00:00+08:00", "2026-04-02T00:00:00+08:00");
+        assert_eq!(
+            code(resend(&f.welding, day1, day2).await),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            code(resend(&f.hr, "yesterday", day2).await),
+            Code::InvalidArgument
+        );
+        let reversed = resend(&f.hr, day2, day1).await.unwrap().into_inner();
+        assert!(!reversed.success);
     }
 
     #[tokio::test]
