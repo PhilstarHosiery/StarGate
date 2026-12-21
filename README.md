@@ -32,7 +32,7 @@ cd client
 # Build jlink runtime image
 ./gradlew jlink
 
-# Build native installer (exe)
+# Build native installer (msi)
 ./gradlew jpackage
 ```
 

@@ -26,6 +26,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "004_delivery_status_and_sender_name.sql",
         include_str!("../migrations/004_delivery_status_and_sender_name.sql"),
     ),
+    (
+        "005_one_open_session_per_contact.sql",
+        include_str!("../migrations/005_one_open_session_per_contact.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +44,13 @@ pub enum DbError {
     UserNotFound(String),
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
+}
+
+impl DbError {
+    /// True if the write would have duplicated a unique value, e.g. a name.
+    pub fn is_duplicate(&self) -> bool {
+        matches!(self, Self::Sql(sqlx::Error::Database(e)) if e.is_unique_violation())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -278,20 +289,53 @@ impl Db {
         Ok(row.map(session_from_row))
     }
 
-    /// Creates a new OPEN session for the given contact phone.
-    pub async fn create_session(&self, contact_phone: &str) -> Result<Session> {
-        let session = Session {
-            session_id: new_id(),
-            contact_phone: contact_phone.to_string(),
-            status: "OPEN".to_string(),
-        };
-        sqlx::query("INSERT INTO sessions (session_id, contact_phone, status) VALUES (?, ?, ?)")
-            .bind(&session.session_id)
-            .bind(&session.contact_phone)
-            .bind(&session.status)
-            .execute(&self.pool)
-            .await?;
-        Ok(session)
+    /// The contact and open session an inbound SMS belongs to, creating what is
+    /// missing: new numbers become unknown contacts (no name, no group). A
+    /// contact without a SIM is pinned to `sim`. Atomic, so simultaneous
+    /// messages from a new number end up in the same session.
+    pub async fn resolve_inbound(&self, phone: &str, sim: i64) -> Result<(Contact, Session)> {
+        let mut tx = self.pool.begin().await?;
+        // Starting with a write takes the write lock up front.
+        sqlx::query(
+            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, NULL, NULL, ?)
+             ON CONFLICT (contact_phone) DO UPDATE SET assigned_sim = excluded.assigned_sim
+             WHERE contacts.assigned_sim = 0",
+        )
+        .bind(phone)
+        .bind(sim)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sessions (session_id, contact_phone, status) VALUES (?, ?, 'OPEN')
+             ON CONFLICT (contact_phone) WHERE status = 'OPEN' DO NOTHING",
+        )
+        .bind(new_id())
+        .bind(phone)
+        .execute(&mut *tx)
+        .await?;
+
+        let (name, group_id, assigned_sim): ContactRow = sqlx::query_as(
+            "SELECT name, group_id, assigned_sim FROM contacts WHERE contact_phone = ?",
+        )
+        .bind(phone)
+        .fetch_one(&mut *tx)
+        .await?;
+        let session: SessionRow = sqlx::query_as(
+            "SELECT session_id, contact_phone, status FROM sessions
+             WHERE contact_phone = ? AND status = 'OPEN'",
+        )
+        .bind(phone)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((
+            Contact {
+                name,
+                group_id,
+                assigned_sim,
+            },
+            session_from_row(session),
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -402,34 +446,6 @@ impl Db {
         }))
     }
 
-    /// Inserts an unknown contact (no name, no group) with the given SIM.
-    pub async fn create_contact(&self, phone: &str, assigned_sim: i64) -> Result<Contact> {
-        sqlx::query(
-            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, NULL, NULL, ?)",
-        )
-        .bind(phone)
-        .bind(assigned_sim)
-        .execute(&self.pool)
-        .await?;
-        Ok(Contact {
-            name: None,
-            group_id: None,
-            assigned_sim,
-        })
-    }
-
-    /// Pins the contact to a SIM, unless it already has one.
-    pub async fn set_sim_if_unset(&self, phone: &str, sim: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE contacts SET assigned_sim = ? WHERE contact_phone = ? AND assigned_sim = 0",
-        )
-        .bind(sim)
-        .bind(phone)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn rename_contact(&self, phone: &str, name: &str) -> Result<()> {
         sqlx::query("UPDATE contacts SET name = ? WHERE contact_phone = ?")
             .bind(name)
@@ -529,19 +545,33 @@ impl Db {
         group_id: &str,
         name: &str,
     ) -> Result<Session> {
-        if self.get_contact_by_phone(phone).await?.is_some() {
-            return Err(DbError::ContactExists);
-        }
         let name = (!name.is_empty()).then_some(name);
-        sqlx::query(
-            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, ?, ?, 0)",
+        let session = Session {
+            session_id: new_id(),
+            contact_phone: phone.to_string(),
+            status: "OPEN".to_string(),
+        };
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, ?, ?, 0)
+             ON CONFLICT (contact_phone) DO NOTHING",
         )
         .bind(phone)
         .bind(name)
         .bind(group_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        self.create_session(phone).await
+        if inserted.rows_affected() == 0 {
+            return Err(DbError::ContactExists);
+        }
+        sqlx::query("INSERT INTO sessions (session_id, contact_phone, status) VALUES (?, ?, ?)")
+            .bind(&session.session_id)
+            .bind(&session.contact_phone)
+            .bind(&session.status)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(session)
     }
 
     // -------------------------------------------------------------------------
@@ -805,8 +835,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_gateway_message_is_ignored() {
         let db = test_db().await;
-        db.create_contact("+639170000000", 1).await.unwrap();
-        let session = db.create_session("+639170000000").await.unwrap();
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
         let now = Utc::now();
         let first = db
             .create_message(
@@ -875,8 +904,7 @@ mod tests {
     async fn number_can_be_retired_repeatedly_and_keeps_its_sim() {
         let db = test_db().await;
         let phone = "+639170000001";
-        db.create_contact(phone, 2).await.unwrap();
-        db.create_session(phone).await.unwrap();
+        db.resolve_inbound(phone, 2).await.unwrap();
         for _ in 0..3 {
             db.retire_contact(phone).await.unwrap();
         }
@@ -892,8 +920,7 @@ mod tests {
     async fn retire_rejects_missing_and_archived_contacts() {
         let db = test_db().await;
         let phone = "+639170000001";
-        db.create_contact(phone, 1).await.unwrap();
-        db.create_session(phone).await.unwrap();
+        db.resolve_inbound(phone, 1).await.unwrap();
         db.retire_contact(phone).await.unwrap();
         for phone in ["+630000000000", "+639170000001-old"] {
             assert!(matches!(
@@ -913,8 +940,7 @@ mod tests {
     async fn deleting_a_user_keeps_their_messages_and_name() {
         let db = test_db().await;
         let user = db.create_user("maria", "x", false).await.unwrap();
-        db.create_contact("+639170000001", 1).await.unwrap();
-        let session = db.create_session("+639170000001").await.unwrap();
+        let (_, session) = db.resolve_inbound("+639170000001", 1).await.unwrap();
         db.create_message(
             &session.session_id,
             "OUTBOUND",
@@ -963,6 +989,55 @@ mod tests {
         assert_eq!(messages[0].sent_by_username, None);
         assert_eq!(messages[1].sent_by_username.as_deref(), Some("maria"));
         assert_eq!(messages[1].delivery_status, None);
+    }
+
+    #[tokio::test]
+    async fn migration_005_merges_duplicate_open_sessions() {
+        let db = Db::open_in_memory().await.unwrap();
+        for (_, sql) in &MIGRATIONS[..4] {
+            sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO contacts VALUES ('+1', NULL, NULL, 1), ('+2', NULL, NULL, 1);
+             INSERT INTO sessions VALUES ('old', '+1', 'CLOSED'), ('a', '+1', 'OPEN'),
+                                         ('b', '+1', 'OPEN'), ('c', '+2', 'OPEN');
+             INSERT INTO messages (message_id, session_id, direction, text) VALUES
+                 ('1', 'old', 'INBOUND', ''), ('2', 'a', 'INBOUND', ''),
+                 ('3', 'b', 'INBOUND', ''), ('4', 'c', 'INBOUND', '');",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(MIGRATIONS[4].1)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for (id, count) in [("old", 1), ("a", 2), ("c", 1)] {
+            assert_eq!(db.get_messages_by_session(id).await.unwrap().len(), count);
+        }
+        assert!(db.get_session_by_id("b").await.unwrap().is_none());
+    }
+
+    /// On disk, since the in-memory database has only one connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simultaneous_messages_from_a_new_number_share_a_session() {
+        let dir = std::env::temp_dir().join(format!("stargate-db-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(dir.join("t.db").to_str().unwrap()).await.unwrap();
+        db.migrate().await.unwrap();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { db.resolve_inbound("+639170000001", 1).await })
+            })
+            .collect();
+        let mut ids = HashSet::new();
+        for task in tasks {
+            ids.insert(task.await.unwrap().unwrap().1.session_id);
+        }
+        db.pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ids.len(), 1);
     }
 
     #[tokio::test]

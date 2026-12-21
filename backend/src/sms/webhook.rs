@@ -13,9 +13,10 @@ use serde::Deserialize;
 use sha2::Sha256;
 use tracing::{error, info, warn};
 
-use crate::db::{Db, format_timestamp};
+use crate::db::{Db, DbError, format_timestamp};
 use crate::grpc::StreamManager;
 use crate::pb;
+use crate::phone;
 
 /// Webhooks whose X-Timestamp is further than this from now are rejected.
 const MAX_CLOCK_SKEW_SECS: i64 = 5 * 60;
@@ -89,58 +90,24 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
     let payload = event.payload;
     let phone = payload.sender.unwrap_or_default();
     let message = payload.message.unwrap_or_default();
-    let sim = payload.sim_number.unwrap_or_default();
+    let sim = payload.sim_number.unwrap_or_default().max(0);
     if phone.is_empty() || message.is_empty() {
         return (StatusCode::BAD_REQUEST, "missing sender or message");
     }
 
     info!(from = %phone, sim, "webhook: inbound SMS");
 
-    // Look up or create the contact; new numbers become unknown contacts
-    // pinned to whichever SIM received them.
-    let contact = match st.db.get_contact_by_phone(&phone).await {
-        Ok(Some(contact)) => {
-            // Contacts first reached by an outbound message have no SIM yet.
-            if contact.assigned_sim == 0
-                && sim > 0
-                && let Err(e) = st.db.set_sim_if_unset(&phone, sim).await
-            {
-                // Not worth losing the message over; the next one retries.
-                error!(err = %e, "webhook: SetSimIfUnset failed");
-            }
-            contact
-        }
-        Ok(None) => match st.db.create_contact(&phone, sim).await {
-            Ok(contact) => {
-                info!(phone = %phone, "webhook: created unknown contact");
-                contact
-            }
-            Err(e) => {
-                error!(err = %e, "webhook: CreateContact failed");
-                return INTERNAL;
-            }
-        },
+    let phone = match contact_phone(&st.db, phone).await {
+        Ok(phone) => phone,
         Err(e) => {
             error!(err = %e, "webhook: GetContactByPhone failed");
             return INTERNAL;
         }
     };
-
-    // Look up or create an open session.
-    let session = match st.db.get_open_session_by_phone(&phone).await {
-        Ok(Some(session)) => session,
-        Ok(None) => match st.db.create_session(&phone).await {
-            Ok(session) => {
-                info!(session_id = %session.session_id, "webhook: created new session");
-                session
-            }
-            Err(e) => {
-                error!(err = %e, "webhook: CreateSession failed");
-                return INTERNAL;
-            }
-        },
+    let (contact, session) = match st.db.resolve_inbound(&phone, sim).await {
+        Ok(resolved) => resolved,
         Err(e) => {
-            error!(err = %e, "webhook: GetOpenSessionByPhone failed");
+            error!(err = %e, "webhook: ResolveInbound failed");
             return INTERNAL;
         }
     };
@@ -192,11 +159,23 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
                 timestamp: format_timestamp(received_at),
                 sender_username: String::new(),
             };
-            st.streams.broadcast(&event, &targets);
+            st.streams.broadcast(&event, &targets, None);
         }
     }
 
     OK
+}
+
+/// The number a sender's contact is stored under: E.164 where possible. Short
+/// codes and names ("GLOBE") are kept as they are, and so are numbers that
+/// already have a contact from before normalization.
+async fn contact_phone(db: &Db, sender: String) -> Result<String, DbError> {
+    match phone::normalize(&sender) {
+        Some(phone) if phone != sender && db.get_contact_by_phone(&sender).await?.is_none() => {
+            Ok(phone)
+        }
+        _ => Ok(sender),
+    }
 }
 
 /// Checks X-Signature against HMAC-SHA256(secret, body + X-Timestamp) and
@@ -287,6 +266,22 @@ mod tests {
             assert_eq!(reply, OK);
             let contact = db.get_contact_by_phone(phone).await.unwrap().unwrap();
             assert_eq!(contact.assigned_sim, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn senders_are_normalized_unless_already_known() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        db.resolve_inbound("09170000001", 1).await.unwrap();
+        for (sender, want) in [
+            ("09170000001", "09170000001"),
+            ("09170000002", "+639170000002"),
+            ("+639170000003", "+639170000003"),
+            ("GLOBE", "GLOBE"),
+            ("8080", "8080"),
+        ] {
+            assert_eq!(contact_phone(&db, sender.to_string()).await.unwrap(), want);
         }
     }
 

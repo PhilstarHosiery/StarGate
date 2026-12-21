@@ -4,6 +4,11 @@
 *.so
 stargate-server
 
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
 # Rust
 target/
 

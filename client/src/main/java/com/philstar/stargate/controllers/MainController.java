@@ -15,6 +15,7 @@ import java.awt.SystemTray;
 import java.awt.TrayIcon;
 import java.awt.TrayIcon.MessageType;
 import java.awt.image.BufferedImage;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.collections.transformation.FilteredList;
 import javafx.concurrent.Task;
@@ -23,6 +24,7 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
+import javafx.util.Duration;
 
 import java.time.Instant;
 import java.time.ZoneId;
@@ -40,6 +42,7 @@ public class MainController {
     private volatile String pendingSessionId;
 
     // Toolbar
+    @FXML private Label  connectionLabel;
     @FXML private Label  usernameLabel;
     @FXML private Button adminButton;
     @FXML private Button assignButton;
@@ -67,6 +70,12 @@ public class MainController {
     private boolean sending;
     /** The session list is being modified, so selection changes are not the user's. */
     private boolean updatingSessions;
+
+    private static final Duration MIN_RECONNECT_DELAY = Duration.seconds(1);
+    private static final Duration MAX_RECONNECT_DELAY = Duration.seconds(30);
+    private Duration reconnectDelay = MIN_RECONNECT_DELAY;
+    /** The inbox stream is open. */
+    private boolean connected;
 
     // -------------------------------------------------------------------------
 
@@ -114,8 +123,7 @@ public class MainController {
         GrpcClient grpc = state.getGrpc();
         grpc.setOnSessionExpired(() -> Platform.runLater(() -> onSessionExpired(grpc)));
 
-        loadSessions();
-        startSubscription();
+        subscribe(grpc); // loads the sessions once connected
         initTrayIcon();
     }
 
@@ -125,14 +133,22 @@ public class MainController {
 
     private void loadSessions() {
         AppState state = AppState.get();
+        GrpcClient grpc = state.getGrpc();
         Task<List<ChatSession>> task = new Task<>() {
             @Override
             protected List<ChatSession> call() {
-                return state.getGrpc().getSessions();
+                return grpc.getSessions();
             }
         };
-        task.setOnSucceeded(e -> state.setSessions(task.getValue()));
-        task.setOnFailed(e -> showError("Failed to load sessions: " + task.getException().getMessage()));
+        task.setOnSucceeded(e -> {
+            if (state.getGrpc() == grpc) changeSessions(() -> state.setSessions(task.getValue()));
+        });
+        // If the connection is gone, reconnecting loads them again.
+        task.setOnFailed(e -> {
+            if (state.getGrpc() == grpc && connected) {
+                showError("Failed to load sessions: " + task.getException().getMessage());
+            }
+        });
         bg(task);
     }
 
@@ -165,7 +181,7 @@ public class MainController {
             scrollToBottom();
         });
         task.setOnFailed(e -> {
-            if (isSelected(sessionId)) showError("Failed to load messages.");
+            if (isSelected(sessionId) && connected) showError("Failed to load messages.");
         });
         bg(task);
     }
@@ -302,20 +318,51 @@ public class MainController {
     // Real-time subscription
     // -------------------------------------------------------------------------
 
-    private void startSubscription() {
-        AppState state = AppState.get();
-        state.getGrpc().subscribeToInbox(new StreamObserver<>() {
+    /** Opens the inbox stream, and reopens it whenever it ends until logout. */
+    private void subscribe(GrpcClient grpc) {
+        if (AppState.get().getGrpc() != grpc) return; // signed out
+        grpc.subscribeToInbox(new StreamObserver<>() {
             @Override
             public void onNext(MessageEvent event) {
-                Platform.runLater(() -> handleEvent(event));
+                Platform.runLater(() -> {
+                    if (AppState.get().getGrpc() == grpc) handleEvent(event);
+                });
             }
             @Override
             public void onError(Throwable t) {
-                // Channel shut down on logout — nothing to do.
+                Platform.runLater(() -> onDisconnected(grpc));
             }
             @Override
-            public void onCompleted() {}
-        });
+            public void onCompleted() {
+                Platform.runLater(() -> onDisconnected(grpc));
+            }
+        }, () -> Platform.runLater(() -> onConnected(grpc)));
+    }
+
+    private void onConnected(GrpcClient grpc) {
+        if (AppState.get().getGrpc() != grpc) return;
+        setConnected(true);
+        reconnectDelay = MIN_RECONNECT_DELAY;
+        // Catch up on anything missed while there was no stream.
+        loadSessions();
+        ChatSession selected = AppState.get().getSelectedSession();
+        if (selected != null) loadMessages(selected.getSessionId());
+    }
+
+    private void onDisconnected(GrpcClient grpc) {
+        if (AppState.get().getGrpc() != grpc) return;
+        setConnected(false);
+        PauseTransition wait = new PauseTransition(reconnectDelay);
+        wait.setOnFinished(e -> subscribe(grpc));
+        wait.play();
+        Duration next = reconnectDelay.multiply(2);
+        reconnectDelay = next.greaterThan(MAX_RECONNECT_DELAY) ? MAX_RECONNECT_DELAY : next;
+    }
+
+    private void setConnected(boolean value) {
+        connected = value;
+        connectionLabel.setVisible(!value);
+        connectionLabel.setManaged(!value);
     }
 
     private void handleEvent(MessageEvent event) {
@@ -449,7 +496,7 @@ public class MainController {
         grid.setPadding(new Insets(16));
 
         TextField phoneField = new TextField();
-        phoneField.setPromptText("+63...");
+        phoneField.setPromptText("0917… or +63…");
 
         ChoiceBox<String> groupChoice = new ChoiceBox<>();
         groupChoice.getItems().addAll(groupNames);
@@ -478,8 +525,7 @@ public class MainController {
         Optional<ButtonType> result = dlg.showAndWait();
         if (result.isEmpty() || result.get() != ButtonType.OK) return;
 
-        String raw     = phoneField.getText().trim();
-        String phone   = raw.startsWith("0") ? "+63" + raw.substring(1) : raw;
+        String phone   = phoneField.getText().trim(); // the server normalizes it
         String groupId = groupIds.get(groupChoice.getSelectionModel().getSelectedIndex());
         String name    = nameField.getText().trim();
 

@@ -11,7 +11,8 @@ use tonic::metadata::MetadataMap;
 /// A token that has not been used for this long stops working.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-type TokenHash = [u8; 32];
+/// Identifies a signed-in session without exposing its token.
+pub type TokenHash = [u8; 32];
 
 struct Entry {
     user_id: String,
@@ -66,8 +67,7 @@ impl TokenStore {
     }
 
     /// Revokes the user's tokens, except `keep` if given.
-    pub fn revoke_user(&self, user_id: &str, keep: Option<&str>) {
-        let keep = keep.map(hash);
+    pub fn revoke_user(&self, user_id: &str, keep: Option<TokenHash>) {
         self.lock()
             .retain(|key, e| e.user_id != user_id || Some(*key) == keep);
     }
@@ -82,7 +82,7 @@ pub fn bearer_token(metadata: &MetadataMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-fn hash(token: &str) -> TokenHash {
+pub fn hash(token: &str) -> TokenHash {
     Sha256::digest(token.as_bytes()).into()
 }
 
@@ -124,7 +124,7 @@ mod tests {
         let current = store.issue("a");
         let other = store.issue("a");
         let b = store.issue("b");
-        store.revoke_user("a", Some(&current));
+        store.revoke_user("a", Some(hash(&current)));
         assert!(store.validate(&current).is_some());
         assert!(store.validate(&other).is_none());
         store.revoke_user("a", None);

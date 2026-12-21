@@ -75,6 +75,12 @@
     -fx-font-size: 13px;
 }
 
+.toolbar-offline {
+    -fx-text-fill: #ffb347;
+    -fx-font-weight: bold;
+    -fx-font-size: 13px;
+}
+
 .btn-toolbar {
     -fx-background-color: transparent;
     -fx-text-fill: #ccc;
@@ -108,7 +114,6 @@
     -fx-text-fill: #aab;
     -fx-font-weight: bold;
     -fx-font-size: 12px;
-    -fx-text-transform: uppercase;
 }
 
 .btn-new-session {

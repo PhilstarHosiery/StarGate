@@ -5,3 +5,6 @@ build/
 
 # Generated protobuf sources
 src/generated/
+
+# Written by compileJava
+src/main/java/gradle/

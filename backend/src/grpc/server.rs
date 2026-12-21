@@ -6,16 +6,19 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
-use super::auth::{TokenStore, bearer_token};
+use super::auth::{TokenHash, TokenStore, bearer_token, hash};
 use super::streams::{InboxStream, StreamManager};
 use crate::db::{Db, DbError, format_timestamp};
 use crate::models::{Contact, Session, User};
 use crate::password;
 use crate::pb;
 use crate::pb::star_gate_core_server::StarGateCore;
+use crate::phone;
 use crate::sms::OutboundClient;
 
 type RpcResult<T> = Result<Response<T>, Status>;
+
+const DUPLICATE_GROUP: &str = "a group with that name already exists";
 
 /// Implements every RPC of the StarGateCore service.
 pub struct StarGateService {
@@ -123,6 +126,11 @@ impl StarGateService {
     }
 }
 
+/// Identifies the signed-in session a request belongs to.
+fn session_of(metadata: &MetadataMap) -> Option<TokenHash> {
+    bearer_token(metadata).map(hash)
+}
+
 /// Logs the underlying error and returns an opaque Internal status.
 fn internal(op: &str, err: impl Display) -> Status {
     error!(err = %err, "{op}: error");
@@ -185,7 +193,7 @@ impl StarGateCore for StarGateService {
         request: Request<pb::ChangePasswordRequest>,
     ) -> RpcResult<pb::ActionResponse> {
         let caller = self.authenticate(request.metadata()).await?;
-        let token = bearer_token(request.metadata()).map(str::to_string);
+        let current = session_of(request.metadata());
         let req = request.into_inner();
         if req.current_password.is_empty() || req.new_password.is_empty() {
             return Ok(Response::new(fail("current and new password are required")));
@@ -201,7 +209,8 @@ impl StarGateCore for StarGateService {
             .await
             .map_err(|e| internal("ChangePassword", e))?;
         // Sign out everywhere else, in case the old password was compromised.
-        self.tokens.revoke_user(&caller.user_id, token.as_deref());
+        self.tokens.revoke_user(&caller.user_id, current);
+        self.streams.close_user(&caller.user_id, current);
         info!(user_id = %caller.user_id, "ChangePassword: success");
         Ok(Response::new(ok()))
     }
@@ -214,7 +223,11 @@ impl StarGateCore for StarGateService {
         request: Request<pb::Empty>,
     ) -> RpcResult<Self::SubscribeToInboxStream> {
         let caller = self.authenticate(request.metadata()).await?;
-        Ok(Response::new(self.streams.register(&caller.user_id)))
+        let session = session_of(request.metadata())
+            .ok_or_else(|| Status::unauthenticated("not signed in"))?;
+        Ok(Response::new(
+            self.streams.register(&caller.user_id, session),
+        ))
     }
 
     /// All sessions the user has permission to see.
@@ -282,6 +295,7 @@ impl StarGateCore for StarGateService {
         request: Request<pb::ReplyRequest>,
     ) -> RpcResult<pb::ActionResponse> {
         let caller = self.authenticate(request.metadata()).await?;
+        let sender = session_of(request.metadata());
         let req = request.into_inner();
         if req.session_id.is_empty() || req.message_text.is_empty() {
             return Ok(Response::new(fail(
@@ -335,10 +349,6 @@ impl StarGateCore for StarGateService {
         {
             Err(e) => warn!(err = %e, "SendReply: GetUsersWithAccessToGroup failed"),
             Ok(targets) => {
-                let others: Vec<String> = targets
-                    .into_iter()
-                    .filter(|id| *id != caller.user_id)
-                    .collect();
                 let event = pb::MessageEvent {
                     session_id: req.session_id.clone(),
                     message_text: req.message_text.clone(),
@@ -346,7 +356,7 @@ impl StarGateCore for StarGateService {
                     timestamp: format_timestamp(now),
                     sender_username: caller.username.clone(),
                 };
-                self.streams.broadcast(&event, &others);
+                self.streams.broadcast(&event, &targets, sender);
             }
         }
 
@@ -437,7 +447,7 @@ impl StarGateCore for StarGateService {
                         sender_type: "system".to_string(),
                         ..Default::default()
                     };
-                    self.streams.broadcast(&event, &targets);
+                    self.streams.broadcast(&event, &targets, None);
                 }
             }
         }
@@ -476,6 +486,9 @@ impl StarGateCore for StarGateService {
                 "phone_number and group_id are required",
             ));
         }
+        let phone = phone::normalize(&req.phone_number).ok_or_else(|| {
+            Status::invalid_argument("enter a full number, like 09171234567 or +639171234567")
+        })?;
         let allowed = self
             .db
             .user_has_access(&caller.user_id, &req.group_id)
@@ -487,7 +500,7 @@ impl StarGateCore for StarGateService {
 
         let session = match self
             .db
-            .start_outbound_session(&req.phone_number, &req.group_id, &req.contact_name)
+            .start_outbound_session(&phone, &req.group_id, &req.contact_name)
             .await
         {
             Ok(session) => session,
@@ -548,6 +561,9 @@ impl StarGateCore for StarGateService {
             .create_user(&req.username, &hash, req.has_global_access)
             .await
         {
+            if e.is_duplicate() {
+                return Ok(Response::new(fail("that username is already taken")));
+            }
             error!(err = %e, "CreateUser: db error");
             return Ok(Response::new(fail(format!("could not create user: {e}"))));
         }
@@ -569,6 +585,7 @@ impl StarGateCore for StarGateService {
             .await
             .map_err(|e| internal("DeleteUser", e))?;
         self.tokens.revoke_user(&req.user_id, None);
+        self.streams.close_user(&req.user_id, None);
         info!(user_id = %req.user_id, by = %caller.user_id, "admin: DeleteUser");
         Ok(Response::new(ok()))
     }
@@ -579,11 +596,13 @@ impl StarGateCore for StarGateService {
         if req.name.is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
-        let group = self
-            .db
-            .create_group(&req.name)
-            .await
-            .map_err(|e| internal("CreateGroup", e))?;
+        let group = self.db.create_group(&req.name).await.map_err(|e| {
+            if e.is_duplicate() {
+                Status::already_exists(DUPLICATE_GROUP)
+            } else {
+                internal("CreateGroup", e)
+            }
+        })?;
         info!(name = %req.name, by = %caller.user_id, "admin: CreateGroup");
         Ok(Response::new(pb::Group {
             id: group.group_id,
@@ -600,10 +619,10 @@ impl StarGateCore for StarGateService {
         if req.group_id.is_empty() || req.new_name.is_empty() {
             return Ok(Response::new(fail("group_id and new_name are required")));
         }
-        self.db
-            .rename_group(&req.group_id, &req.new_name)
-            .await
-            .map_err(|e| internal("RenameGroup", e))?;
+        match self.db.rename_group(&req.group_id, &req.new_name).await {
+            Err(e) if e.is_duplicate() => return Ok(Response::new(fail(DUPLICATE_GROUP))),
+            result => result.map_err(|e| internal("RenameGroup", e))?,
+        }
         info!(group_id = %req.group_id, new_name = %req.new_name, by = %caller.user_id, "admin: RenameGroup");
         Ok(Response::new(ok()))
     }
@@ -675,8 +694,8 @@ mod tests {
             .await
             .unwrap()
             .session_id;
-        db.create_contact(UNKNOWN, 1).await.unwrap();
-        let unknown_session = db.create_session(UNKNOWN).await.unwrap().session_id;
+        let (_, unknown) = db.resolve_inbound(UNKNOWN, 1).await.unwrap();
+        let unknown_session = unknown.session_id;
 
         let sms = OutboundClient::new(&SmsConfig::default()).unwrap();
         let svc = StarGateService::new(db, Arc::new(StreamManager::new()), Arc::new(sms));
@@ -852,6 +871,41 @@ mod tests {
         assert!(!resp.into_inner().success);
         let stored = f.svc.db.get_messages_by_session(&f.welder_session).await;
         assert!(stored.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_sessions_use_normalized_numbers() {
+        let f = fixture().await;
+        let create = |phone: &str| {
+            let body = pb::CreateSessionRequest {
+                phone_number: phone.to_string(),
+                group_id: f.welding_id.clone(),
+                contact_name: String::new(),
+            };
+            f.svc.create_session(req(&f.welding, body))
+        };
+        let created = create("0917-123-4567").await.unwrap().into_inner();
+        assert_eq!(created.contact_phone, "+639171234567");
+        assert_eq!(code(create("+639171234567").await), Code::AlreadyExists);
+        assert_eq!(code(create("0917-123").await), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_are_explained() {
+        let f = fixture().await;
+        let create = pb::CreateGroupRequest {
+            name: "Welding".to_string(),
+        };
+        assert_eq!(
+            code(f.svc.create_group(req(&f.hr, create)).await),
+            Code::AlreadyExists
+        );
+        let rename = pb::RenameGroupRequest {
+            group_id: f.welding_id.clone(),
+            new_name: "Logistics".to_string(),
+        };
+        let resp = f.svc.rename_group(req(&f.hr, rename)).await.unwrap();
+        assert_eq!(resp.into_inner().error_message, DUPLICATE_GROUP);
     }
 
     #[tokio::test]

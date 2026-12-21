@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 public class GrpcClient {
 
@@ -38,6 +39,9 @@ public class GrpcClient {
     GrpcClient(String host, int port, InputStream serverCert) {
         channel = Grpc.newChannelBuilderForAddress(host, port, credentials(serverCert))
                 .intercept(new SessionInterceptor())
+                // Notice a dead connection while a call (the inbox stream) is open.
+                .keepAliveTime(30, TimeUnit.SECONDS)
+                .keepAliveTimeout(10, TimeUnit.SECONDS)
                 .build();
         blocking = StarGateCoreGrpc.newBlockingStub(channel);
         async    = StarGateCoreGrpc.newStub(channel);
@@ -208,8 +212,27 @@ public class GrpcClient {
                 .build());
     }
 
-    public void subscribeToInbox(StreamObserver<MessageEvent> observer) {
-        async.subscribeToInbox(Empty.getDefaultInstance(), observer);
+    /** @param onSubscribed called on a gRPC thread once the server is sending events */
+    public void subscribeToInbox(StreamObserver<MessageEvent> observer, Runnable onSubscribed) {
+        channel.resetConnectBackoff(); // the caller does its own
+        async.withInterceptors(new ClientInterceptor() {
+            @Override
+            public <Q, R> ClientCall<Q, R> interceptCall(MethodDescriptor<Q, R> method,
+                                                         CallOptions options, Channel next) {
+                return new ForwardingClientCall.SimpleForwardingClientCall<>(next.newCall(method, options)) {
+                    @Override
+                    public void start(Listener<R> listener, Metadata headers) {
+                        super.start(new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
+                            @Override
+                            public void onHeaders(Metadata responseHeaders) {
+                                onSubscribed.run();
+                                super.onHeaders(responseHeaders);
+                            }
+                        }, headers);
+                    }
+                };
+            }
+        }).subscribeToInbox(Empty.getDefaultInstance(), observer);
     }
 
     public void shutdown() {

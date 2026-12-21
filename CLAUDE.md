@@ -49,13 +49,13 @@ Centralized, real-time SMS Gateway for Philstar. Remote contacts text a central 
 - Replies are sent via `SendReply` gRPC call → the backend POSTs to the SMS Gate / RUT241 API with the Contact's `assigned_sim`, avoiding cross-network fees.
 
 ### Real-Time Communication
-- JavaFX connects on login via a persistent gRPC `StreamObserver`.
+- JavaFX connects on login via a persistent gRPC `StreamObserver`. If the stream ends it reconnects with backoff, then reloads sessions and messages.
 - The backend pushes `MessageEvent` payloads immediately on webhook receipt.
 - JavaFX applies updates with `Platform.runLater()`.
 
 ## gRPC Contract
 
-Defined in `proto/stargate.proto`. The service is `StarGateCoreServer`.
+Defined in `proto/stargate.proto`. The service is `StarGateCore`.
 
 | RPC | Type | Description |
 |-----|------|-------------|
@@ -69,7 +69,7 @@ Defined in `proto/stargate.proto`. The service is `StarGateCoreServer`.
 | `RenameContact` | Unary | Set display name on a contact |
 | `AssignContact` | Unary | Move contact to a group; broadcasts re-routing event |
 | `RetireContact` | Unary | Archive old contact (rename to `phone-old`, then `phone-old-2`, …) and close its session, create fresh unknown contact |
-| `CreateSession` | Unary | Start an outbound conversation to a new phone number |
+| `CreateSession` | Unary | Start an outbound conversation to a new phone number (normalized to E.164) |
 | `ListUsers` | Unary | Admin: all users with their group mappings |
 | `CreateUser` | Unary | Admin: add a new user |
 | `DeleteUser` | Unary | Admin: remove a user |

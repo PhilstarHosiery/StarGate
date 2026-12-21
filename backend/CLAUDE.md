@@ -59,6 +59,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 | `src/logging.rs` | tracing setup; log file that reopens on SIGHUP |
 | `src/models.rs` | Shared data structs (User, Contact, Group, Session, Message) |
 | `src/db.rs` | All database queries (sqlx/SQLite); runs embedded `migrations/*.sql` on startup |
+| `src/phone.rs` | Normalizes phone numbers to E.164; the only place that does |
 | `src/password.rs` | bcrypt hash/verify on the blocking pool (cost 10) |
 | `src/grpc/server.rs` | Implements every RPC (`StarGateCore` trait) |
 | `src/grpc/auth.rs` | `TokenStore` — session tokens issued by `Login` |
@@ -71,9 +72,9 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 
 `webhook.rs` → `db.rs` (store message) → `streams.rs` `broadcast()` → gRPC `SubscribeToInbox` streams on connected clients.
 
-`server.rs` `send_reply()` follows the same path in reverse: store outbound message (`PENDING`) → `outbound.rs` `send()` → mark it `SENT` or `FAILED` → if sent, `broadcast()` to all *other* connected users so their UIs update.
+`server.rs` `send_reply()` follows the same path in reverse: store outbound message (`PENDING`) → `outbound.rs` `send()` → mark it `SENT` or `FAILED` → if sent, `broadcast()` to every other connected session that can see it (including the sender's own on other computers) so their UIs update.
 
-Each user has at most one stream; a new subscription for the same user replaces (and ends) the previous one. Events are queued per stream (bounded); if a client stops reading, further events to it are dropped with a warning.
+Streams are keyed by login session (token hash), so one user can be connected from several computers; a new subscription for the same session replaces the previous one. Events are queued per stream (bounded); a client that stops reading is disconnected, and catches up by reloading when it reconnects.
 
 ### Access control
 
