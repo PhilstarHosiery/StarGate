@@ -187,17 +187,17 @@ async fn run(args: Args, log_file: Option<LogFile>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Registers the webhook, retrying until it works: the phone may be rebooting
+/// Registers the webhooks, retrying until it works: the phone may be rebooting
 /// or offline when the server starts.
 async fn register_webhook(sms_out: Arc<OutboundClient>, url: String) {
     let mut delay = Duration::from_secs(2);
     while let Err(e) = sms_out.register_webhook(&url).await {
         error!(err = %format!("{e:#}"), retry_in = ?delay,
-            "failed to register webhook with SMS Gate; inbound SMS may not arrive");
+            "failed to register webhooks with SMS Gate; inbound SMS and delivery reports may not arrive");
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
-    info!(url = %url, "webhook registered with SMS Gate");
+    info!(url = %url, "webhooks registered with SMS Gate");
 }
 
 async fn wait_for(mut rx: watch::Receiver<bool>) {

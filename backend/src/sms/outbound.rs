@@ -11,6 +11,13 @@ use crate::config::SmsConfig;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Webhooks to register: (id, event). SMS Gate allows one event per webhook.
+const WEBHOOKS: &[(&str, &str)] = &[
+    ("stargate-inbound", "sms:received"),
+    ("stargate-delivered", "sms:delivered"),
+    ("stargate-failed", "sms:failed"),
+];
+
 pub struct OutboundClient {
     http: reqwest::Client,
     gate_url: String,
@@ -26,6 +33,7 @@ enum Auth {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SendRequest<'a> {
+    id: &'a str,
     phone_numbers: [&'a str; 1],
     text_message: TextMessage<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,28 +75,31 @@ impl OutboundClient {
         }
     }
 
-    /// Registers this server's webhook URL with SMS Gate so it POSTs inbound SMS to us.
+    /// Registers this server's webhook URL with SMS Gate so it POSTs inbound SMS
+    /// and delivery reports to us. Safe to repeat.
     pub async fn register_webhook(&self, webhook_url: &str) -> anyhow::Result<()> {
-        let resp = self
-            .post("/webhooks")
-            .json(&json!({
-                "id": "stargate-inbound",
-                "event": "sms:received",
-                "url": webhook_url,
-            }))
-            .send()
-            .await
-            .context("sms: register webhook")?;
-        if resp.status().as_u16() >= 300 {
-            bail!("sms: register webhook: unexpected status {}", resp.status());
+        for (id, event) in WEBHOOKS {
+            let resp = self
+                .post("/webhooks")
+                .json(&json!({ "id": id, "event": event, "url": webhook_url }))
+                .send()
+                .await
+                .with_context(|| format!("sms: register {event} webhook"))?;
+            if resp.status().as_u16() >= 300 {
+                bail!(
+                    "sms: register {event} webhook: unexpected status {}",
+                    resp.status()
+                );
+            }
         }
         Ok(())
     }
 
     /// Sends an SMS to one recipient. `sim` is 1 (Globe) or 2 (Smart); 0 (unset)
-    /// lets the gateway pick its default SIM.
-    pub async fn send(&self, to: &str, sim: i64, text: &str) -> anyhow::Result<()> {
+    /// lets the gateway pick its default SIM. Delivery reports refer to `id`.
+    pub async fn send(&self, id: &str, to: &str, sim: i64, text: &str) -> anyhow::Result<()> {
         let body = SendRequest {
+            id,
             phone_numbers: [to],
             text_message: TextMessage { text },
             sim_number: u8::try_from(sim).ok().filter(|&n| n > 0),
@@ -119,13 +130,14 @@ mod tests {
     #[test]
     fn send_request_matches_sms_gate_schema() {
         let body = SendRequest {
+            id: "m1",
             phone_numbers: ["+639170000000"],
             text_message: TextMessage { text: "hi" },
             sim_number: Some(2),
         };
         assert_eq!(
             serde_json::to_value(&body).unwrap(),
-            json!({"phoneNumbers": ["+639170000000"], "textMessage": {"text": "hi"}, "simNumber": 2})
+            json!({"id": "m1", "phoneNumbers": ["+639170000000"], "textMessage": {"text": "hi"}, "simNumber": 2})
         );
 
         let body = SendRequest {

@@ -327,15 +327,16 @@ impl StarGateCore for StarGateService {
         let sent = self
             .sms_out
             .send(
+                &message_id,
                 &session.contact_phone,
                 contact.assigned_sim,
                 &req.message_text,
             )
             .await;
         let status = if sent.is_ok() { "SENT" } else { "FAILED" };
-        if let Err(e) = self.db.set_delivery_status(&message_id, status).await {
+        if let Err(e) = self.db.set_dispatch_status(&message_id, status).await {
             // The row stays PENDING; the caller still learns the real outcome.
-            error!(err = %e, message_id = %message_id, status, "SendReply: SetDeliveryStatus failed");
+            error!(err = %e, message_id = %message_id, status, "SendReply: SetDispatchStatus failed");
         }
         if let Err(e) = sent {
             error!(err = %format!("{e:#}"), phone = %session.contact_phone, "SendReply: SMS dispatch failed");
@@ -355,6 +356,7 @@ impl StarGateCore for StarGateService {
                     sender_type: caller.user_id.clone(),
                     timestamp: format_timestamp(now),
                     sender_username: caller.username.clone(),
+                    delivery_status: String::new(),
                 };
                 self.streams.broadcast(&event, &targets, sender);
             }

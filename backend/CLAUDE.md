@@ -64,7 +64,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 | `src/grpc/server.rs` | Implements every RPC (`StarGateCore` trait) |
 | `src/grpc/auth.rs` | `TokenStore` — session tokens issued by `Login` |
 | `src/grpc/streams.rs` | `StreamManager` — thread-safe map of active `SubscribeToInbox` streams |
-| `src/sms/webhook.rs` | HTTP router: inbound SMS webhook + `/healthz` |
+| `src/sms/webhook.rs` | HTTP router: SMS Gate webhooks (inbound SMS, delivery reports) + `/healthz` |
 | `src/sms/outbound.rs` | Sends outbound SMS / registers the webhook via the SMS Gate REST API |
 | `build.rs` | Generates the `pb` module from the proto — do not hand-edit generated code |
 
@@ -75,6 +75,8 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 `server.rs` `send_reply()` follows the same path in reverse: store outbound message (`PENDING`) → `outbound.rs` `send()` → mark it `SENT` or `FAILED` → if sent, `broadcast()` to every other connected session that can see it (including the sender's own on other computers) so their UIs update.
 
 Streams are keyed by login session (token hash), so one user can be connected from several computers; a new subscription for the same session replaces the previous one. Events are queued per stream (bounded); a client that stops reading is disconnected, and catches up by reloading when it reconnects.
+
+Later, SMS Gate's `sms:delivered` / `sms:failed` webhooks move the message to `DELIVERED` / `FAILED` (`set_delivery_report`) and a status event goes to everyone who can see the session. `DELIVERED` is final; not every network returns delivery reports, so `SENT` can be the last status.
 
 ### Access control
 

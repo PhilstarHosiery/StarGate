@@ -77,6 +77,7 @@ public class MainController {
     /** Only the latest message load is rendered. */
     private int latestLoad;
     private boolean loadingMessages;
+    private boolean scrollAfterLoad;
 
     /** The session list is being modified, so selection changes are not the user's. */
     private boolean updatingSessions;
@@ -174,7 +175,7 @@ public class MainController {
         updateChatControls();
         showDraft(session.getSessionId());
         messagesBox.getChildren().clear();
-        loadMessages(session.getSessionId());
+        loadMessages(session.getSessionId(), true);
     }
 
     private void showDraft(String sessionId) {
@@ -184,9 +185,12 @@ public class MainController {
         replyField.setText(drafts.getOrDefault(sessionId, ""));
     }
 
-    private void loadMessages(String sessionId) {
+    /** @param scroll whether to scroll to the newest message afterwards */
+    private void loadMessages(String sessionId, boolean scroll) {
         AppState state = AppState.get();
         int load = ++latestLoad;
+        // Replacing a load that was going to scroll: do it for both.
+        scrollAfterLoad = scroll || (loadingMessages && scrollAfterLoad);
         loadingMessages = true;
         Task<List<Message>> task = new Task<>() {
             @Override
@@ -200,7 +204,7 @@ public class MainController {
             loadingMessages = false;
             if (!isSelected(sessionId)) return;
             renderMessages(task.getValue());
-            scrollToBottom();
+            if (scrollAfterLoad) scrollToBottom();
         });
         task.setOnFailed(e -> {
             if (load != latestLoad) return;
@@ -214,7 +218,7 @@ public class MainController {
     private void showNewMessage(String sessionId, Runnable addBubble) {
         if (!isSelected(sessionId)) return;
         if (loadingMessages) {
-            loadMessages(sessionId); // the load under way may have missed it
+            loadMessages(sessionId, true); // the load under way may have missed it
         } else {
             addBubble.run();
             scrollToBottom();
@@ -316,6 +320,7 @@ public class MainController {
         }
         boolean failed = "FAILED".equals(deliveryStatus);
         if (failed) meta += " • Failed to send";
+        else if ("DELIVERED".equals(deliveryStatus)) meta += " • Delivered";
         else if ("PENDING".equals(deliveryStatus)) meta += " • Not confirmed";
         Label metaLabel = new Label(meta);
         metaLabel.getStyleClass().add("bubble-time");
@@ -381,7 +386,7 @@ public class MainController {
         // Catch up on anything missed while there was no stream.
         loadSessions();
         ChatSession selected = AppState.get().getSelectedSession();
-        if (selected != null) loadMessages(selected.getSessionId());
+        if (selected != null) loadMessages(selected.getSessionId(), true);
     }
 
     private void onDisconnected(GrpcClient grpc) {
@@ -400,8 +405,28 @@ public class MainController {
         connectionLabel.setManaged(!value);
     }
 
+    /** An earlier outbound message was delivered or failed. */
+    private void onDeliveryStatus(MessageEvent event) {
+        AppState state = AppState.get();
+        String sessionId = event.getSessionId();
+        if (isSelected(sessionId)) loadMessages(sessionId, false);
+        if ("FAILED".equals(event.getDeliveryStatus())
+                && event.getSenderUsername().equals(state.getUsername())) {
+            String name = state.getSessions().stream()
+                    .filter(s -> s.getSessionId().equals(sessionId))
+                    .map(s -> state.getContactDisplayName(s.getContactPhone()))
+                    .findFirst().orElse("a contact");
+            showNotification("Not delivered", "your message to " + name + " failed to send", sessionId);
+        }
+    }
+
     private void handleEvent(MessageEvent event) {
         AppState state = AppState.get();
+
+        if (!event.getDeliveryStatus().isEmpty()) {
+            onDeliveryStatus(event);
+            return;
+        }
 
         // "system" events (from AssignContact) carry no message text; skip display.
         if (!event.getMessageText().isEmpty()) {
@@ -488,7 +513,7 @@ public class MainController {
                         addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username, "SENT"));
             } else {
                 // The server keeps failed messages in the history; show it.
-                if (isSelected(sessionId)) loadMessages(sessionId);
+                if (isSelected(sessionId)) loadMessages(sessionId, true);
                 showError("Send failed: " + resp.getErrorMessage());
             }
         });

@@ -115,7 +115,8 @@ message Message {
   string sent_by_user_id   = 5;  // empty if inbound or the user was deleted
   string timestamp         = 6;  // ISO 8601
   string sent_by_username  = 7;  // empty if inbound
-  // Outbound only: "PENDING" | "SENT" (accepted by the SMS gateway) | "FAILED".
+  // Outbound only: "PENDING" | "SENT" (accepted by the SMS gateway) |
+  // "DELIVERED" (confirmed by the recipient's network) | "FAILED".
   // Empty if inbound, or stored before delivery status was recorded.
   string delivery_status   = 8;
 }
@@ -126,6 +127,10 @@ message MessageEvent {
   string sender_type     = 3;  // "Contact" | user_id of the replying user
   string timestamp       = 4;  // ISO 8601
   string sender_username = 5;  // empty for inbound
+  // Set only when an earlier outbound message was "DELIVERED" or "FAILED".
+  // sender_type is then "status", message_text is empty and sender_username
+  // names the user who sent that message.
+  string delivery_status = 6;
 }
 
 // -----------------------------------------------------------------------------

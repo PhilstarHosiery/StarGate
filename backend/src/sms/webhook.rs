@@ -1,4 +1,4 @@
-//! HTTP server for inbound SMS webhooks from SMS Gate, plus /healthz.
+//! HTTP server for SMS Gate webhooks (inbound SMS, delivery reports), plus /healthz.
 
 use std::sync::Arc;
 
@@ -46,6 +46,7 @@ struct SmsGatePayload {
     message: Option<String>,
     sim_number: Option<i64>,
     received_at: Option<String>,
+    reason: Option<String>, // sms:failed only
 }
 
 pub fn router(db: Db, streams: Arc<StreamManager>, webhook_secret: String) -> Router {
@@ -82,12 +83,54 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
         }
     };
 
-    // Only handle inbound SMS events.
-    if event.event.as_deref() != Some("sms:received") {
-        return OK;
+    match event.event.as_deref() {
+        Some("sms:received") => handle_received(&st, event.payload).await,
+        Some("sms:delivered") => handle_report(&st, event.payload, "DELIVERED").await,
+        Some("sms:failed") => handle_report(&st, event.payload, "FAILED").await,
+        _ => OK,
+    }
+}
+
+/// Updates an outbound message and tells everyone who can see it.
+async fn handle_report(st: &WebhookState, payload: SmsGatePayload, status: &str) -> Reply {
+    let message_id = payload.message_id.unwrap_or_default();
+    let (session_id, sender) = match st.db.set_delivery_report(&message_id, status).await {
+        Ok(Some(message)) => message,
+        Ok(None) => return OK, // a repeat, or not sent by us
+        Err(e) => {
+            error!(err = %e, "webhook: SetDeliveryReport failed");
+            return INTERNAL;
+        }
+    };
+    if status == "FAILED" {
+        warn!(message_id = %message_id, reason = ?payload.reason, "webhook: SMS not delivered");
     }
 
-    let payload = event.payload;
+    let event = pb::MessageEvent {
+        session_id,
+        sender_type: "status".to_string(),
+        sender_username: sender.unwrap_or_default(),
+        delivery_status: status.to_string(),
+        ..Default::default()
+    };
+    // The status is stored; clients that miss the event see it on reload.
+    match users_with_access(&st.db, &event.session_id).await {
+        Ok(targets) => st.streams.broadcast(&event, &targets, None),
+        Err(e) => error!(err = %e, "webhook: users with access lookup failed"),
+    }
+    OK
+}
+
+async fn users_with_access(db: &Db, session_id: &str) -> Result<Vec<String>, DbError> {
+    let Some(session) = db.get_session_by_id(session_id).await? else {
+        return Ok(Vec::new());
+    };
+    let contact = db.get_contact_by_phone(&session.contact_phone).await?;
+    let group_id = contact.and_then(|c| c.group_id);
+    db.get_users_with_access_to_group(group_id.as_deref()).await
+}
+
+async fn handle_received(st: &WebhookState, payload: SmsGatePayload) -> Reply {
     let phone = payload.sender.unwrap_or_default();
     let message = payload.message.unwrap_or_default();
     let sim = payload.sim_number.unwrap_or_default().max(0);
@@ -158,6 +201,7 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
                 sender_type: "Contact".to_string(),
                 timestamp: format_timestamp(received_at),
                 sender_username: String::new(),
+                delivery_status: String::new(),
             };
             st.streams.broadcast(&event, &targets, None);
         }
@@ -283,6 +327,50 @@ mod tests {
         ] {
             assert_eq!(contact_phone(&db, sender.to_string()).await.unwrap(), want);
         }
+    }
+
+    #[tokio::test]
+    async fn delivery_report_updates_the_message_and_is_broadcast_once() {
+        use tokio_stream::StreamExt;
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        let hr = db.create_user("hr", "x", true).await.unwrap();
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
+        let id = db
+            .create_message(
+                &session.session_id,
+                "OUTBOUND",
+                "hi",
+                Some(&hr),
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let streams = Arc::new(StreamManager::new());
+        let mut inbox = streams.register(&hr, [1; 32]);
+        let state = WebhookState {
+            db,
+            streams: streams.clone(),
+            secret: "".into(),
+        };
+        let body = format!(
+            r#"{{"event":"sms:failed","payload":{{"messageId":"{id}","recipient":"+639170000000",
+                "simNumber":null,"failedAt":"2026-01-02T15:04:05.123+08:00","reason":"no signal"}}}}"#
+        );
+        for _ in 0..2 {
+            let reply =
+                handle_webhook(State(state.clone()), HeaderMap::new(), body.clone().into()).await;
+            assert_eq!(reply, OK);
+        }
+        streams.close_all();
+        let event = inbox.next().await.unwrap().unwrap();
+        assert_eq!(event.session_id, session.session_id);
+        assert_eq!(event.delivery_status, "FAILED");
+        assert_eq!(event.sender_username, "hr");
+        assert!(inbox.next().await.is_none());
     }
 
     #[test]

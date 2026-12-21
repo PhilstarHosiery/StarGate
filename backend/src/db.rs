@@ -386,7 +386,7 @@ impl Db {
     /// `gateway_message_id` is the SMS Gate message ID used, together with the
     /// text, to deduplicate webhook retries (None for outbound). `timestamp` is the authoritative
     /// message time. Outbound messages start out PENDING; see
-    /// `set_delivery_status`. Returns the new message_id, or Ok(None) if the
+    /// `set_dispatch_status`. Returns the new message_id, or Ok(None) if the
     /// message was already recorded.
     pub async fn create_message(
         &self,
@@ -422,14 +422,38 @@ impl Db {
         Ok(Some(message_id))
     }
 
-    /// Records the outcome of an outbound dispatch: "SENT" or "FAILED".
-    pub async fn set_delivery_status(&self, message_id: &str, status: &str) -> Result<()> {
-        sqlx::query("UPDATE messages SET delivery_status = ? WHERE message_id = ?")
-            .bind(status)
-            .bind(message_id)
-            .execute(&self.pool)
-            .await?;
+    /// Records the outcome of handing a message to the gateway: "SENT" or
+    /// "FAILED". Ignored if the gateway has already reported a later status.
+    pub async fn set_dispatch_status(&self, message_id: &str, status: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE messages SET delivery_status = ?
+             WHERE message_id = ? AND delivery_status = 'PENDING'",
+        )
+        .bind(status)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// Records the gateway's report on an outbound message: "DELIVERED" or
+    /// "FAILED". DELIVERED is final. Returns the message's session_id and
+    /// sender's username, or None if nothing changed (unknown message, repeat).
+    pub async fn set_delivery_report(
+        &self,
+        message_id: &str,
+        status: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        Ok(sqlx::query_as(
+            "UPDATE messages SET delivery_status = ?1
+             WHERE message_id = ?2 AND direction = 'OUTBOUND'
+               AND delivery_status IS NOT ?1 AND delivery_status IS NOT 'DELIVERED'
+             RETURNING session_id, sent_by_username",
+        )
+        .bind(status)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     // -------------------------------------------------------------------------
@@ -892,6 +916,61 @@ mod tests {
                 .unwrap();
             assert!(stored.is_some(), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn delivery_status_only_moves_forward() {
+        let db = test_db().await;
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
+        let id = db
+            .create_message(
+                &session.session_id,
+                "OUTBOUND",
+                "hi",
+                None,
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let status = || async {
+            let messages = db.get_messages_by_session(&session.session_id).await;
+            messages.unwrap()[0].delivery_status.clone().unwrap()
+        };
+        assert!(
+            db.set_delivery_report(&id, "FAILED")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        db.set_dispatch_status(&id, "SENT").await.unwrap(); // lost the race
+        assert_eq!(status().await, "FAILED");
+        assert!(
+            db.set_delivery_report(&id, "FAILED")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.set_delivery_report(&id, "DELIVERED")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.set_delivery_report(&id, "FAILED")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(status().await, "DELIVERED");
+        assert!(
+            db.set_delivery_report("?", "FAILED")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
