@@ -422,6 +422,16 @@ impl Db {
         Ok(Some(message_id))
     }
 
+    /// When the latest inbound message was received; None if there are none.
+    pub async fn latest_inbound_at(&self) -> Result<Option<DateTime<Utc>>> {
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT CAST(MAX(timestamp) AS TEXT) FROM messages WHERE direction = 'INBOUND'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(latest.as_deref().map(parse_timestamp))
+    }
+
     /// True if an inbound message with this text, received from this number
     /// within `window` of `received_at`, is already stored. Conversations archived
     /// by `retire_contact` count too.
@@ -945,6 +955,27 @@ mod tests {
                 .unwrap();
             assert!(stored.is_some(), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn latest_inbound_ignores_outbound() {
+        let db = test_db().await;
+        assert_eq!(db.latest_inbound_at().await.unwrap(), None);
+        let (_, session) = db.resolve_inbound("+639170000000", 1).await.unwrap();
+        for (direction, at) in [
+            ("INBOUND", "2026-04-01 10:00:00"),
+            ("INBOUND", "2026-03-01 10:00:00"),
+            ("OUTBOUND", "2026-05-01 10:00:00"),
+        ] {
+            let at = parse_timestamp(at);
+            db.create_message(&session.session_id, direction, "hi", None, None, at)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.latest_inbound_at().await.unwrap(),
+            Some(parse_timestamp("2026-04-01 10:00:00"))
+        );
     }
 
     #[tokio::test]

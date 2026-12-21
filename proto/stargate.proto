@@ -63,6 +63,10 @@ service StarGateCore {
   // missed ones. Returns once the phone has accepted; the texts then arrive as
   // ordinary MessageEvents with their original timestamps.
   rpc ResendInbox(ResendInboxRequest) returns (ActionResponse);
+
+  // When the latest stored inbound message was received — the suggested start
+  // for ResendInbox.
+  rpc GetLatestInbound(Empty) returns (LatestInboundResponse);
 }
 
 // -----------------------------------------------------------------------------
@@ -240,6 +244,10 @@ message ChangePasswordRequest {
   reserved 1;
   string current_password = 2;
   string new_password     = 3;
+}
+
+message LatestInboundResponse {
+  string timestamp = 1;  // ISO 8601; empty if there are no inbound messages
 }
 
 message ResendInboxRequest {

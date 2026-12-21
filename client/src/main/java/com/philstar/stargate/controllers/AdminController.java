@@ -101,6 +101,7 @@ public class AdminController {
         resendTo.setValue(LocalDate.now());
 
         loadData();
+        suggestResendFrom();
     }
 
     private void loadData() {
@@ -327,6 +328,24 @@ public class AdminController {
     // -------------------------------------------------------------------------
     // Missed Texts
     // -------------------------------------------------------------------------
+
+    /** Starts "From" on the day of the latest stored inbound text; stays today if unavailable. */
+    private void suggestResendFrom() {
+        AppState state = AppState.get();
+        LocalDate initial = resendFrom.getValue();
+        Task<String> task = new Task<>() {
+            @Override protected String call() {
+                return state.getGrpc().getLatestInbound();
+            }
+        };
+        task.setOnSucceeded(e -> {
+            // Keep a date chosen in the meantime.
+            if (task.getValue().isEmpty() || !initial.equals(resendFrom.getValue())) return;
+            resendFrom.setValue(LocalDate.ofInstant(
+                    Instant.parse(task.getValue()), ZoneId.systemDefault()));
+        });
+        bg(task);
+    }
 
     @FXML
     private void onResendInbox() {

@@ -213,6 +213,11 @@ public class GrpcClient {
                 .build());
     }
 
+    /** When the latest inbound message was received, as ISO 8601; empty if there are none. */
+    public String getLatestInbound() {
+        return blocking.getLatestInbound(Empty.getDefaultInstance()).getTimestamp();
+    }
+
     /** Asks the gateway phone to send its inbox for this period again. */
     public ActionResponse resendInbox(Instant since, Instant until) {
         return blocking.resendInbox(ResendInboxRequest.newBuilder()

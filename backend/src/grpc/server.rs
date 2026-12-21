@@ -643,6 +643,21 @@ impl StarGateCore for StarGateService {
         Ok(Response::new(ok()))
     }
 
+    async fn get_latest_inbound(
+        &self,
+        request: Request<pb::Empty>,
+    ) -> RpcResult<pb::LatestInboundResponse> {
+        self.authenticate_admin(request.metadata()).await?;
+        let latest = self
+            .db
+            .latest_inbound_at()
+            .await
+            .map_err(|e| internal("GetLatestInbound", e))?;
+        Ok(Response::new(pb::LatestInboundResponse {
+            timestamp: latest.map(format_timestamp).unwrap_or_default(),
+        }))
+    }
+
     async fn resend_inbox(
         &self,
         request: Request<pb::ResendInboxRequest>,
@@ -1030,6 +1045,14 @@ mod tests {
         assert_eq!(
             code(resend(&f.hr, "yesterday", day2).await),
             Code::InvalidArgument
+        );
+        assert_eq!(
+            code(
+                f.svc
+                    .get_latest_inbound(req(&f.welding, pb::Empty {}))
+                    .await
+            ),
+            Code::PermissionDenied
         );
         let reversed = resend(&f.hr, day2, day1).await.unwrap().into_inner();
         assert!(!reversed.success);
