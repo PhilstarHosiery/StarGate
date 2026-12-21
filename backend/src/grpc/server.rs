@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -120,13 +119,6 @@ impl StarGateService {
             group_id,
             status: session.status,
             contact_name,
-        }
-    }
-
-    async fn username(&self, user_id: &str) -> String {
-        match self.db.get_user_by_id(user_id).await {
-            Ok(Some(user)) => user.username,
-            _ => String::new(),
         }
     }
 }
@@ -266,35 +258,25 @@ impl StarGateCore for StarGateService {
             .await
             .map_err(|e| internal("GetMessages", e))?;
 
-        let mut usernames: HashMap<String, String> = HashMap::new();
-        let mut out = Vec::with_capacity(messages.len());
-        for m in messages {
-            let sent_by_username = match &m.sent_by_user_id {
-                Some(id) => match usernames.get(id) {
-                    Some(name) => name.clone(),
-                    None => {
-                        let name = self.username(id).await;
-                        usernames.insert(id.clone(), name.clone());
-                        name
-                    }
-                },
-                None => String::new(),
-            };
-            out.push(pb::Message {
+        let messages = messages
+            .into_iter()
+            .map(|m| pb::Message {
                 message_id: m.message_id,
                 session_id: m.session_id,
                 direction: m.direction,
                 text: m.text,
                 sent_by_user_id: m.sent_by_user_id.unwrap_or_default(),
                 timestamp: format_timestamp(m.timestamp),
-                sent_by_username,
-            });
-        }
-        Ok(Response::new(pb::MessagesResponse { messages: out }))
+                sent_by_username: m.sent_by_username.unwrap_or_default(),
+                delivery_status: m.delivery_status.unwrap_or_default(),
+            })
+            .collect();
+        Ok(Response::new(pb::MessagesResponse { messages }))
     }
 
     /// Stores an outbound message, sends it via the SMS gateway on the
     /// contact's sticky SIM, and broadcasts it to the other users who can see it.
+    /// A message the gateway did not accept stays in the history as FAILED.
     async fn send_reply(
         &self,
         request: Request<pb::ReplyRequest>,
@@ -309,8 +291,13 @@ impl StarGateCore for StarGateService {
 
         let (session, contact) = self.accessible_session(&caller, &req.session_id).await?;
 
+        if session.status != "OPEN" {
+            return Ok(Response::new(fail("this conversation is closed")));
+        }
+
         let now = Utc::now();
-        self.db
+        let message_id = self
+            .db
             .create_message(
                 &req.session_id,
                 "OUTBOUND",
@@ -320,17 +307,23 @@ impl StarGateCore for StarGateService {
                 now,
             )
             .await
-            .map_err(|e| internal("SendReply: CreateMessage", e))?;
+            .map_err(|e| internal("SendReply: CreateMessage", e))?
+            .ok_or_else(|| internal("SendReply: CreateMessage", "message was not stored"))?;
 
-        if let Err(e) = self
+        let sent = self
             .sms_out
             .send(
                 &session.contact_phone,
                 contact.assigned_sim,
                 &req.message_text,
             )
-            .await
-        {
+            .await;
+        let status = if sent.is_ok() { "SENT" } else { "FAILED" };
+        if let Err(e) = self.db.set_delivery_status(&message_id, status).await {
+            // The row stays PENDING; the caller still learns the real outcome.
+            error!(err = %e, message_id = %message_id, status, "SendReply: SetDeliveryStatus failed");
+        }
+        if let Err(e) = sent {
             error!(err = %format!("{e:#}"), phone = %session.contact_phone, "SendReply: SMS dispatch failed");
             return Ok(Response::new(fail(format!("SMS dispatch failed: {e:#}"))));
         }
@@ -374,7 +367,10 @@ impl StarGateCore for StarGateService {
             .db
             .retire_contact(&req.contact_phone)
             .await
-            .map_err(|e| internal("RetireContact", e))?;
+            .map_err(|e| match e {
+                DbError::ContactNotActive => Status::not_found(e.to_string()),
+                e => internal("RetireContact", e),
+            })?;
         info!(phone = %req.contact_phone, by = %caller.user_id, "RetireContact: success");
         Ok(Response::new(pb::ChatSession {
             session_id: session.session_id,
@@ -804,16 +800,70 @@ mod tests {
     #[tokio::test]
     async fn denied_reply_is_not_stored() {
         let f = fixture().await;
-        let reply = pb::ReplyRequest {
-            session_id: f.welder_session.clone(),
-            message_text: "hi".to_string(),
-        };
+        let reply = reply(&f.welder_session);
         assert_eq!(
             code(f.svc.send_reply(req(&f.logistics, reply)).await),
             Code::PermissionDenied
         );
         let stored = f.svc.db.get_messages_by_session(&f.welder_session).await;
         assert!(stored.unwrap().is_empty());
+    }
+
+    fn reply(session_id: &str) -> pb::ReplyRequest {
+        pb::ReplyRequest {
+            session_id: session_id.to_string(),
+            message_text: "hi".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn undispatched_reply_is_marked_failed() {
+        let f = fixture().await; // no gateway URL, so every dispatch fails
+        let resp = f
+            .svc
+            .send_reply(req(&f.welding, reply(&f.welder_session)))
+            .await
+            .unwrap();
+        assert!(!resp.into_inner().success);
+        let messages = f
+            .svc
+            .get_messages(req(&f.welding, session(&f.welder_session)))
+            .await
+            .unwrap()
+            .into_inner()
+            .messages;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].delivery_status, "FAILED");
+        assert_eq!(messages[0].sent_by_username, "w");
+    }
+
+    #[tokio::test]
+    async fn closed_session_rejects_replies() {
+        let f = fixture().await;
+        let retire = pb::RetireRequest {
+            contact_phone: WELDER.to_string(),
+        };
+        f.svc.retire_contact(req(&f.hr, retire)).await.unwrap();
+        let resp = f
+            .svc
+            .send_reply(req(&f.hr, reply(&f.welder_session)))
+            .await
+            .unwrap();
+        assert!(!resp.into_inner().success);
+        let stored = f.svc.db.get_messages_by_session(&f.welder_session).await;
+        assert!(stored.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retiring_an_unknown_number_is_not_found() {
+        let f = fixture().await;
+        let retire = pb::RetireRequest {
+            contact_phone: "+630000000000".to_string(),
+        };
+        assert_eq!(
+            code(f.svc.retire_contact(req(&f.hr, retire)).await),
+            Code::NotFound
+        );
     }
 
     #[tokio::test]

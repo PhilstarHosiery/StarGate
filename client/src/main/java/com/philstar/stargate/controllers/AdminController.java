@@ -100,6 +100,7 @@ public class AdminController {
                 Platform.runLater(() -> {
                     groups.setAll(g);
                     users.setAll(u);
+                    state.loadGroups(g);
                     // Pre-populate checked map entries for all groups
                     for (Group gr : g) {
                         groupChecked.computeIfAbsent(gr.getId(), id -> new SimpleBooleanProperty(false));
@@ -166,7 +167,6 @@ public class AdminController {
             };
             task.setOnSucceeded(e -> {
                 if (task.getValue().getSuccess()) {
-                    state.loadGroups(List.copyOf(groups));
                     loadData();
                 } else {
                     showError(task.getValue().getErrorMessage());

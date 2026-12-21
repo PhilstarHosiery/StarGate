@@ -33,21 +33,26 @@ load_rc_config "$name"
 : ${stargate_log:="/var/log/stargate/server.log"}
 : ${stargate_user:="stargate"}
 
+# rc.subr sees ${stargate_user} and already runs ${command} as that user via su(1),
+# so daemon(8) is unprivileged too: it needs no -u, and its pidfile must live in a
+# directory that user can write to.
+piddir="/var/run/${name}"
+pidfile="${piddir}/server.pid"
 procname="/usr/local/bin/stargate-server"
 command="/usr/sbin/daemon"
-command_args="-P /var/run/${name}.pid -u ${stargate_user} \
+command_args="-p ${pidfile} \
     ${procname} \
     -config ${stargate_config} \
-    -log    ${stargate_log} \
-    -pid-file /var/run/${name}-server.pid"
-pidfile="/var/run/${name}.pid"
+    -log    ${stargate_log}"
 
 start_precmd="${name}_precmd"
 stargate_precmd() {
-    # Ensure the log directory exists and is owned by the service user.
+    # Runs as root. Ensure the log and pidfile directories exist and are owned by
+    # the service user (/var/run is emptied on boot).
     local logdir
     logdir=$(dirname "${stargate_log}")
     install -d -m 755 -o "${stargate_user}" "${logdir}"
+    install -d -m 755 -o "${stargate_user}" "${piddir}"
 }
 
 run_rc_command "$1"

@@ -84,7 +84,7 @@
                                promptText="Type a message…"
                                onAction="#onSend"
                                styleClass="reply-input"/>
-                    <Button text="Send" onAction="#onSend" styleClass="btn-send"/>
+                    <Button fx:id="sendButton" text="Send" onAction="#onSend" styleClass="btn-send"/>
                 </HBox>
 
             </VBox>

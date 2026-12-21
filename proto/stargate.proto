@@ -112,9 +112,12 @@ message Message {
   string session_id        = 2;
   string direction         = 3;  // "INBOUND" | "OUTBOUND"
   string text              = 4;
-  string sent_by_user_id   = 5;  // empty if inbound (sent by contact)
+  string sent_by_user_id   = 5;  // empty if inbound or the user was deleted
   string timestamp         = 6;  // ISO 8601
   string sent_by_username  = 7;  // empty if inbound
+  // Outbound only: "PENDING" | "SENT" (accepted by the SMS gateway) | "FAILED".
+  // Empty if inbound, or stored before delivery status was recorded.
+  string delivery_status   = 8;
 }
 
 message MessageEvent {

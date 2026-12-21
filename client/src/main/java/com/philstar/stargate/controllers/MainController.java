@@ -35,6 +35,7 @@ import java.util.Optional;
 public class MainController {
 
     // AWT tray icon — initialized once, reused for all OS notifications.
+    // Only touched on the AWT event thread.
     private TrayIcon trayIcon;
     private volatile String pendingSessionId;
 
@@ -60,6 +61,12 @@ public class MainController {
 
     // Reply bar
     @FXML private TextField replyField;
+    @FXML private Button    sendButton;
+
+    /** A reply is on its way to the server. */
+    private boolean sending;
+    /** The session list is being modified, so selection changes are not the user's. */
+    private boolean updatingSessions;
 
     // -------------------------------------------------------------------------
 
@@ -96,7 +103,13 @@ public class MainController {
         });
         sessionList.setItems(filteredSessions);
         sessionList.getSelectionModel().selectedItemProperty().addListener(
-                (obs, old, selected) -> { if (selected != null) onSessionSelected(selected); });
+                (obs, old, selected) -> {
+                    if (selected != null && !updatingSessions) onSessionSelected(selected);
+                });
+        state.setOnGroupsChanged(() -> {
+            sessionList.refresh();
+            updateChatControls();
+        });
 
         GrpcClient grpc = state.getGrpc();
         grpc.setOnSessionExpired(() -> Platform.runLater(() -> onSessionExpired(grpc)));
@@ -132,21 +145,91 @@ public class MainController {
         placeholderLabel.setVisible(false);
         placeholderLabel.setManaged(false);
 
-        contactNameLabel.setText(state.getContactDisplayName(session.getContactPhone()));
-        contactGroupLabel.setText(state.getGroupName(session.getGroupId()));
+        updateChatControls();
+        messagesBox.getChildren().clear();
+        loadMessages(session.getSessionId());
+    }
 
+    private void loadMessages(String sessionId) {
+        AppState state = AppState.get();
         Task<List<Message>> task = new Task<>() {
             @Override
             protected List<Message> call() {
-                return state.getGrpc().getMessages(session.getSessionId());
+                return state.getGrpc().getMessages(sessionId);
             }
         };
+        // The user may have moved on to another session in the meantime.
         task.setOnSucceeded(e -> {
+            if (!isSelected(sessionId)) return;
             renderMessages(task.getValue());
             scrollToBottom();
         });
-        task.setOnFailed(e -> showError("Failed to load messages."));
+        task.setOnFailed(e -> {
+            if (isSelected(sessionId)) showError("Failed to load messages.");
+        });
         bg(task);
+    }
+
+    private static boolean isSelected(String sessionId) {
+        ChatSession selected = AppState.get().getSelectedSession();
+        return selected != null && selected.getSessionId().equals(sessionId);
+    }
+
+    /** Syncs the chat header and buttons with the selected session. */
+    private void updateChatControls() {
+        AppState state = AppState.get();
+        ChatSession session = state.getSelectedSession();
+        if (session == null) return;
+
+        contactNameLabel.setText(state.getContactDisplayName(session.getContactPhone()));
+        contactGroupLabel.setText(state.getGroupName(session.getGroupId()));
+
+        // Rename and Assign stay available on closed sessions: a group can only be
+        // deleted once its archived contacts have been moved elsewhere too.
+        boolean open = "OPEN".equals(session.getStatus());
+        replyField.setDisable(sending || !open);
+        sendButton.setDisable(sending || !open);
+        replyField.setPromptText(open ? "Type a message…" : "This conversation is closed");
+        retireButton.setDisable(!open);
+    }
+
+    /**
+     * Runs a change to the session list, keeping the selected session selected.
+     * Left alone, the ListView selects a neighbour when the selected item moves.
+     */
+    private void changeSessions(Runnable change) {
+        AppState state = AppState.get();
+        updatingSessions = true;
+        try {
+            change.run();
+            ChatSession selected = state.getSelectedSession();
+            if (selected == null) return;
+            String id = selected.getSessionId();
+            state.getSessions().stream()
+                    .filter(s -> s.getSessionId().equals(id))
+                    .findFirst()
+                    .ifPresent(state::setSelectedSession);
+
+            List<ChatSession> visible = sessionList.getItems();
+            int index = -1;
+            for (int i = 0; i < visible.size(); i++) {
+                if (visible.get(i).getSessionId().equals(id)) index = i;
+            }
+            if (index >= 0) sessionList.getSelectionModel().clearAndSelect(index);
+            else sessionList.getSelectionModel().clearSelection(); // hidden by the search
+        } finally {
+            updatingSessions = false;
+        }
+        updateChatControls();
+    }
+
+    /** Puts a new session at the top of the list and opens it. */
+    private void openNewSession(ChatSession session) {
+        changeSessions(() -> {
+            AppState.get().replaceOrAddSession(session);
+            AppState.get().setSelectedSession(session);
+        });
+        onSessionSelected(session);
     }
 
     // -------------------------------------------------------------------------
@@ -157,12 +240,12 @@ public class MainController {
         messagesBox.getChildren().clear();
         for (Message msg : messages) {
             addBubble(msg.getText(), msg.getDirection(), msg.getTimestamp(),
-                      msg.getSentByUserId(), msg.getSentByUsername());
+                      msg.getSentByUserId(), msg.getSentByUsername(), msg.getDeliveryStatus());
         }
     }
 
     private void addBubble(String text, String direction, String timestamp,
-                            String sentByUserId, String senderUsername) {
+                            String sentByUserId, String senderUsername, String deliveryStatus) {
         boolean out  = "OUTBOUND".equals(direction);
         boolean mine = out && AppState.get().getUserId().equals(sentByUserId);
 
@@ -180,8 +263,12 @@ public class MainController {
         if (out && !senderUsername.isEmpty()) {
             meta = senderUsername + " • " + meta;
         }
+        boolean failed = "FAILED".equals(deliveryStatus);
+        if (failed) meta += " • Failed to send";
+        else if ("PENDING".equals(deliveryStatus)) meta += " • Not confirmed";
         Label metaLabel = new Label(meta);
         metaLabel.getStyleClass().add("bubble-time");
+        if (failed) metaLabel.getStyleClass().add("bubble-failed");
         if (out) metaLabel.setAlignment(Pos.CENTER_RIGHT);
 
         VBox bubble = new VBox(2, textLabel, metaLabel);
@@ -242,7 +329,7 @@ public class MainController {
                 String dir = inbound ? "INBOUND" : "OUTBOUND";
                 addBubble(event.getMessageText(), dir, event.getTimestamp(),
                           inbound ? "" : event.getSenderType(),
-                          inbound ? "" : event.getSenderUsername());
+                          inbound ? "" : event.getSenderUsername(), "");
                 scrollToBottom();
             }
 
@@ -262,10 +349,11 @@ public class MainController {
             }
         }
 
-        // If this session isn't in our list yet, fetch and add it; otherwise promote it to top.
+        // Fetch the session if it isn't in our list yet or its group changed ("system");
+        // otherwise just promote it to the top.
         boolean known = state.getSessions().stream()
                 .anyMatch(s -> s.getSessionId().equals(event.getSessionId()));
-        if (!known) {
+        if (!known || "system".equals(event.getSenderType())) {
             GrpcClient grpc = state.getGrpc();
             if (grpc == null) return;
             Task<ChatSession> task = new Task<>() {
@@ -274,13 +362,13 @@ public class MainController {
                     return grpc.getSession(event.getSessionId());
                 }
             };
-            task.setOnSucceeded(e -> state.replaceOrAddSession(task.getValue()));
+            task.setOnSucceeded(e -> changeSessions(() -> state.replaceOrAddSession(task.getValue())));
             bg(task);
         } else {
             state.getSessions().stream()
                     .filter(s -> s.getSessionId().equals(event.getSessionId()))
                     .findFirst()
-                    .ifPresent(state::replaceOrAddSession);
+                    .ifPresent(s -> changeSessions(() -> state.replaceOrAddSession(s)));
         }
     }
 
@@ -291,7 +379,7 @@ public class MainController {
     @FXML
     private void onSend() {
         String text = replyField.getText().trim();
-        if (text.isEmpty()) return;
+        if (text.isEmpty() || sending) return;
 
         AppState state = AppState.get();
         ChatSession session = state.getSelectedSession();
@@ -301,7 +389,8 @@ public class MainController {
         String username  = state.getUsername();
         String sessionId = session.getSessionId();
 
-        replyField.setDisable(true);
+        sending = true;
+        updateChatControls();
         Task<ActionResponse> task = new Task<>() {
             @Override
             protected ActionResponse call() {
@@ -309,18 +398,24 @@ public class MainController {
             }
         };
         task.setOnSucceeded(e -> {
-            replyField.setDisable(false);
+            sending = false;
+            updateChatControls();
             ActionResponse resp = task.getValue();
             if (resp.getSuccess()) {
                 replyField.clear();
-                addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username);
-                scrollToBottom();
+                if (isSelected(sessionId)) {
+                    addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username, "SENT");
+                    scrollToBottom();
+                }
             } else {
+                // The server keeps failed messages in the history; show it.
+                if (isSelected(sessionId)) loadMessages(sessionId);
                 showError("Send failed: " + resp.getErrorMessage());
             }
         });
         task.setOnFailed(e -> {
-            replyField.setDisable(false);
+            sending = false;
+            updateChatControls();
             showError("Failed to send: " + task.getException().getMessage());
         });
         bg(task);
@@ -395,11 +490,7 @@ public class MainController {
             }
         };
         task.setOnSucceeded(e -> {
-            ChatSession sess = task.getValue();
-            if (!name.isEmpty()) state.setContactName(phone, name);
-            state.replaceOrAddSession(sess);
-            state.setSelectedSession(sess);
-            sessionList.getSelectionModel().select(sess);
+            openNewSession(task.getValue());
         });
         task.setOnFailed(e -> {
             Throwable ex = task.getException();
@@ -435,9 +526,12 @@ public class MainController {
                 }
             };
             task.setOnSucceeded(e -> {
-                state.setContactName(phone, name);
-                contactNameLabel.setText(name);
-                sessionList.refresh();
+                ActionResponse resp = task.getValue();
+                if (resp.getSuccess()) {
+                    changeSessions(() -> state.setContactName(phone, name));
+                } else {
+                    showError("Rename failed: " + resp.getErrorMessage());
+                }
             });
             task.setOnFailed(e -> showError("Rename failed."));
             bg(task);
@@ -477,11 +571,14 @@ public class MainController {
                 }
             };
             task.setOnSucceeded(e -> {
-                contactGroupLabel.setText(chosenName);
+                ActionResponse resp = task.getValue();
+                if (!resp.getSuccess()) {
+                    showError("Assign failed: " + resp.getErrorMessage());
+                    return;
+                }
                 // Rebuild the session with the new groupId so SessionCell re-renders correctly.
-                ChatSession updated = session.toBuilder().setGroupId(chosenId).build();
-                state.replaceOrAddSession(updated);
-                state.setSelectedSession(updated);
+                changeSessions(() -> state.updateSession(
+                        session.toBuilder().setGroupId(chosenId).build()));
             });
             task.setOnFailed(e -> showError("Assign failed."));
             bg(task);
@@ -511,17 +608,28 @@ public class MainController {
                 }
             };
             task.setOnSucceeded(e -> {
-                ChatSession fresh = task.getValue();
-                state.replaceOrAddSession(fresh);
-                state.setSelectedSession(fresh);
-                sessionList.getSelectionModel().select(fresh);
-                contactNameLabel.setText(fresh.getContactPhone());
-                contactGroupLabel.setText("Unassigned");
-                messagesBox.getChildren().clear();
+                changeSessions(() -> state.updateSession(
+                        session.toBuilder().setStatus("CLOSED").build()));
+                openNewSession(task.getValue());
+                refreshSession(session.getSessionId()); // now under its archived number
             });
             task.setOnFailed(e -> showError("Retire failed."));
             bg(task);
         });
+    }
+
+    /** Re-fetches a listed session, leaving it where it is in the list. */
+    private void refreshSession(String sessionId) {
+        AppState state = AppState.get();
+        GrpcClient grpc = state.getGrpc();
+        Task<ChatSession> task = new Task<>() {
+            @Override
+            protected ChatSession call() {
+                return grpc.getSession(sessionId);
+            }
+        };
+        task.setOnSucceeded(e -> changeSessions(() -> state.updateSession(task.getValue())));
+        bg(task);
     }
 
     // -------------------------------------------------------------------------
@@ -637,9 +745,13 @@ public class MainController {
     }
 
     private void showNotification(String title, String body, String sessionId) {
-        if (trayIcon == null) return;
+        if (!SystemTray.isSupported()) return;
         pendingSessionId = sessionId;
-        EventQueue.invokeLater(() -> trayIcon.displayMessage("StarGate", title + ": " + body, MessageType.INFO));
+        EventQueue.invokeLater(() -> {
+            if (trayIcon != null) {
+                trayIcon.displayMessage("StarGate", title + ": " + body, MessageType.INFO);
+            }
+        });
     }
 
     private void navigateToPendingSession() {
@@ -658,8 +770,9 @@ public class MainController {
     }
 
     private void removeTrayIcon() {
-        if (trayIcon == null) return;
+        if (!SystemTray.isSupported()) return;
         EventQueue.invokeLater(() -> {
+            if (trayIcon == null) return;
             SystemTray.getSystemTray().remove(trayIcon);
             trayIcon = null;
         });

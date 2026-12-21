@@ -99,7 +99,17 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
     // Look up or create the contact; new numbers become unknown contacts
     // pinned to whichever SIM received them.
     let contact = match st.db.get_contact_by_phone(&phone).await {
-        Ok(Some(contact)) => contact,
+        Ok(Some(contact)) => {
+            // Contacts first reached by an outbound message have no SIM yet.
+            if contact.assigned_sim == 0
+                && sim > 0
+                && let Err(e) = st.db.set_sim_if_unset(&phone, sim).await
+            {
+                // Not worth losing the message over; the next one retries.
+                error!(err = %e, "webhook: SetSimIfUnset failed");
+            }
+            contact
+        }
         Ok(None) => match st.db.create_contact(&phone, sim).await {
             Ok(contact) => {
                 info!(phone = %phone, "webhook: created unknown contact");
@@ -155,8 +165,8 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
             received_at,
         )
         .await;
-    let msg = match stored {
-        Ok(Some(msg)) => msg,
+    match stored {
+        Ok(Some(_)) => {}
         Ok(None) => {
             info!(gateway_id = ?gateway_id, "webhook: duplicate message ignored");
             return OK;
@@ -165,7 +175,7 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
             error!(err = %e, "webhook: CreateMessage failed");
             return INTERNAL;
         }
-    };
+    }
 
     match st
         .db
@@ -179,7 +189,7 @@ async fn handle_webhook(State(st): State<WebhookState>, headers: HeaderMap, body
                 session_id: session.session_id,
                 message_text: message,
                 sender_type: "Contact".to_string(),
-                timestamp: format_timestamp(msg.timestamp),
+                timestamp: format_timestamp(received_at),
                 sender_username: String::new(),
             };
             st.streams.broadcast(&event, &targets);
@@ -253,6 +263,31 @@ mod tests {
         assert!(!verify_signature("other", b"{}", &headers, 1_000_000));
         assert!(!verify_signature("k", b"{}", &headers, 1_000_000 + 301));
         assert!(!verify_signature("k", b"{}", &HeaderMap::new(), 1_000_000));
+    }
+
+    #[tokio::test]
+    async fn first_inbound_sms_pins_the_sim_of_an_outbound_contact() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        let phone = "+639170000000";
+        let group = db.create_group("Welding").await.unwrap();
+        db.start_outbound_session(phone, &group.group_id, "")
+            .await
+            .unwrap();
+        let state = WebhookState {
+            db: db.clone(),
+            streams: Arc::new(StreamManager::new()),
+            secret: "".into(),
+        };
+        for sim in [2, 1] {
+            let body = format!(
+                r#"{{"event":"sms:received","payload":{{"sender":"{phone}","message":"hi","simNumber":{sim}}}}}"#
+            );
+            let reply = handle_webhook(State(state.clone()), HeaderMap::new(), body.into()).await;
+            assert_eq!(reply, OK);
+            let contact = db.get_contact_by_phone(phone).await.unwrap().unwrap();
+            assert_eq!(contact.assigned_sim, 2);
+        }
     }
 
     #[test]

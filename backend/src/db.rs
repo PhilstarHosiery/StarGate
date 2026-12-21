@@ -22,12 +22,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "003_add_fk_indexes.sql",
         include_str!("../migrations/003_add_fk_indexes.sql"),
     ),
+    (
+        "004_delivery_status_and_sender_name.sql",
+        include_str!("../migrations/004_delivery_status_and_sender_name.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("contact already exists")]
     ContactExists,
+    #[error("no active contact with that number")]
+    ContactNotActive,
     #[error("cannot delete group: {0} contact(s) still assigned")]
     GroupNotEmpty(i64),
     #[error("user {0:?} not found")]
@@ -42,7 +48,16 @@ type UserRow = (String, String, String, i64);
 type SessionRow = (String, String, String);
 type ContactRow = (Option<String>, Option<String>, i64);
 type GroupRow = (String, String);
-type MessageRow = (String, String, String, String, Option<String>, String);
+type MessageRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+);
 
 /// Cheap to clone; wraps a connection pool.
 #[derive(Clone)]
@@ -286,7 +301,8 @@ impl Db {
     /// All messages for a session, oldest first.
     pub async fn get_messages_by_session(&self, session_id: &str) -> Result<Vec<Message>> {
         let rows: Vec<MessageRow> = sqlx::query_as(
-            "SELECT message_id, session_id, direction, text, sent_by_user_id, CAST(timestamp AS TEXT)
+            "SELECT message_id, session_id, direction, text, sent_by_user_id, sent_by_username,
+                    CAST(timestamp AS TEXT), delivery_status
              FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
         )
         .bind(session_id)
@@ -295,13 +311,24 @@ impl Db {
         Ok(rows
             .into_iter()
             .map(
-                |(message_id, session_id, direction, text, sent_by_user_id, ts)| Message {
+                |(
                     message_id,
                     session_id,
                     direction,
                     text,
                     sent_by_user_id,
+                    sent_by_username,
+                    ts,
+                    delivery_status,
+                )| Message {
+                    message_id,
+                    session_id,
+                    direction,
+                    text,
+                    sent_by_user_id,
+                    sent_by_username,
                     timestamp: parse_timestamp(&ts),
+                    delivery_status,
                 },
             )
             .collect())
@@ -310,7 +337,9 @@ impl Db {
     /// Inserts a new message. `sent_by_user_id` is None for inbound messages.
     /// `gateway_message_id` is the SMS Gate message ID used to deduplicate
     /// webhook retries (None for outbound). `timestamp` is the authoritative
-    /// message time. Returns Ok(None) if the message was already recorded.
+    /// message time. Outbound messages start out PENDING; see
+    /// `set_delivery_status`. Returns the new message_id, or Ok(None) if the
+    /// message was already recorded.
     pub async fn create_message(
         &self,
         session_id: &str,
@@ -319,33 +348,40 @@ impl Db {
         sent_by_user_id: Option<&str>,
         gateway_message_id: Option<&str>,
         timestamp: DateTime<Utc>,
-    ) -> Result<Option<Message>> {
-        let message = Message {
-            message_id: new_id(),
-            session_id: session_id.to_string(),
-            direction: direction.to_string(),
-            text: text.to_string(),
-            sent_by_user_id: sent_by_user_id.map(str::to_string),
-            timestamp,
-        };
+    ) -> Result<Option<String>> {
+        let message_id = new_id();
+        let delivery_status = (direction == "OUTBOUND").then_some("PENDING");
         let result = sqlx::query(
             "INSERT OR IGNORE INTO messages
-               (message_id, session_id, direction, text, sent_by_user_id, timestamp, gateway_message_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+               (message_id, session_id, direction, text, sent_by_user_id, sent_by_username,
+                timestamp, gateway_message_id, delivery_status)
+             VALUES (?, ?, ?, ?, ?, (SELECT username FROM users WHERE user_id = ?), ?, ?, ?)",
         )
-        .bind(&message.message_id)
-        .bind(&message.session_id)
-        .bind(&message.direction)
-        .bind(&message.text)
+        .bind(&message_id)
+        .bind(session_id)
+        .bind(direction)
+        .bind(text)
+        .bind(sent_by_user_id)
         .bind(sent_by_user_id)
         .bind(format_timestamp(timestamp))
         .bind(gateway_message_id)
+        .bind(delivery_status)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
             return Ok(None); // duplicate — already processed
         }
-        Ok(Some(message))
+        Ok(Some(message_id))
+    }
+
+    /// Records the outcome of an outbound dispatch: "SENT" or "FAILED".
+    pub async fn set_delivery_status(&self, message_id: &str, status: &str) -> Result<()> {
+        sqlx::query("UPDATE messages SET delivery_status = ? WHERE message_id = ?")
+            .bind(status)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -382,6 +418,18 @@ impl Db {
         })
     }
 
+    /// Pins the contact to a SIM, unless it already has one.
+    pub async fn set_sim_if_unset(&self, phone: &str, sim: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE contacts SET assigned_sim = ? WHERE contact_phone = ? AND assigned_sim = 0",
+        )
+        .bind(sim)
+        .bind(phone)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn rename_contact(&self, phone: &str, name: &str) -> Result<()> {
         sqlx::query("UPDATE contacts SET name = ? WHERE contact_phone = ?")
             .bind(name)
@@ -400,11 +448,13 @@ impl Db {
         Ok(())
     }
 
-    /// Archives the contact under phone+"-old" (with its sessions, the open one
-    /// closed), then creates a new unknown contact and OPEN session for the same
-    /// number. Returns the new session.
+    /// Archives the contact under phone+"-old" ("-old-2", "-old-3", ... if the
+    /// number was retired before) with its sessions, the open one closed. Then
+    /// creates a new unknown contact on the same SIM, and an OPEN session, for
+    /// the same number. Returns the new session.
+    /// Fails with ContactNotActive if the contact has no open session, i.e. it
+    /// does not exist or is itself an archived contact.
     pub async fn retire_contact(&self, phone: &str) -> Result<Session> {
-        let old_phone = format!("{phone}-old");
         let mut tx = self.pool.begin().await?;
 
         // Sessions are re-pointed before the contact is renamed, so FK checks
@@ -413,12 +463,28 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        sqlx::query(
+        let closed = sqlx::query(
             "UPDATE sessions SET status = 'CLOSED' WHERE contact_phone = ? AND status = 'OPEN'",
         )
         .bind(phone)
         .execute(&mut *tx)
         .await?;
+        if closed.rows_affected() == 0 {
+            return Err(DbError::ContactNotActive);
+        }
+
+        let mut old_phone = format!("{phone}-old");
+        let mut n = 1;
+        while sqlx::query("SELECT 1 FROM contacts WHERE contact_phone = ?")
+            .bind(&old_phone)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            n += 1;
+            old_phone = format!("{phone}-old-{n}");
+        }
+
         sqlx::query("UPDATE sessions SET contact_phone = ? WHERE contact_phone = ?")
             .bind(&old_phone)
             .bind(phone)
@@ -430,9 +496,11 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, NULL, NULL, 0)",
+            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim)
+             SELECT ?, NULL, NULL, assigned_sim FROM contacts WHERE contact_phone = ?",
         )
         .bind(phone)
+        .bind(&old_phone)
         .execute(&mut *tx)
         .await?;
 
@@ -615,10 +683,15 @@ impl Db {
             .collect())
     }
 
-    /// Removes a user and their group mappings.
+    /// Removes a user and their group mappings. Messages they sent are kept,
+    /// still showing their username.
     pub async fn delete_user(&self, user_id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM user_groups WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE messages SET sent_by_user_id = NULL WHERE sent_by_user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
@@ -796,6 +869,100 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn number_can_be_retired_repeatedly_and_keeps_its_sim() {
+        let db = test_db().await;
+        let phone = "+639170000001";
+        db.create_contact(phone, 2).await.unwrap();
+        db.create_session(phone).await.unwrap();
+        for _ in 0..3 {
+            db.retire_contact(phone).await.unwrap();
+        }
+        for archived in ["-old", "-old-2", "-old-3"] {
+            let old = db.get_contact_by_phone(&format!("{phone}{archived}")).await;
+            assert!(old.unwrap().is_some(), "{archived}");
+        }
+        let fresh = db.get_contact_by_phone(phone).await.unwrap().unwrap();
+        assert_eq!(fresh.assigned_sim, 2);
+    }
+
+    #[tokio::test]
+    async fn retire_rejects_missing_and_archived_contacts() {
+        let db = test_db().await;
+        let phone = "+639170000001";
+        db.create_contact(phone, 1).await.unwrap();
+        db.create_session(phone).await.unwrap();
+        db.retire_contact(phone).await.unwrap();
+        for phone in ["+630000000000", "+639170000001-old"] {
+            assert!(matches!(
+                db.retire_contact(phone).await,
+                Err(DbError::ContactNotActive)
+            ));
+        }
+        assert!(
+            db.get_contact_by_phone("+630000000000")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_keeps_their_messages_and_name() {
+        let db = test_db().await;
+        let user = db.create_user("maria", "x", false).await.unwrap();
+        db.create_contact("+639170000001", 1).await.unwrap();
+        let session = db.create_session("+639170000001").await.unwrap();
+        db.create_message(
+            &session.session_id,
+            "OUTBOUND",
+            "hi",
+            Some(&user),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        db.delete_user(&user).await.unwrap();
+
+        assert!(db.get_user_by_id(&user).await.unwrap().is_none());
+        let messages = db
+            .get_messages_by_session(&session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(messages[0].sent_by_user_id, None);
+        assert_eq!(messages[0].sent_by_username.as_deref(), Some("maria"));
+        db.create_user("maria", "x", false).await.unwrap(); // name is free again
+    }
+
+    #[tokio::test]
+    async fn migration_004_backfills_sender_names() {
+        let db = Db::open_in_memory().await.unwrap();
+        for (_, sql) in &MIGRATIONS[..3] {
+            sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO users VALUES ('u1', 'maria', 'x', 0);
+             INSERT INTO contacts VALUES ('+63917', NULL, NULL, 1);
+             INSERT INTO sessions VALUES ('s1', '+63917', 'OPEN');
+             INSERT INTO messages (message_id, session_id, direction, text, sent_by_user_id, timestamp)
+             VALUES ('m1', 's1', 'INBOUND', 'a', NULL, '2026-01-01T00:00:00Z'),
+                    ('m2', 's1', 'OUTBOUND', 'b', 'u1', '2026-01-01T00:00:01Z');",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(MIGRATIONS[3].1)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let messages = db.get_messages_by_session("s1").await.unwrap();
+        assert_eq!(messages[0].sent_by_username, None);
+        assert_eq!(messages[1].sent_by_username.as_deref(), Some("maria"));
+        assert_eq!(messages[1].delivery_status, None);
     }
 
     #[tokio::test]

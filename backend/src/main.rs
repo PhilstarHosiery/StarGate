@@ -256,12 +256,17 @@ fn load_tls(cfg: &ServerConfig) -> anyhow::Result<Option<ServerTlsConfig>> {
     Ok(Some(ServerTlsConfig::new().identity(identity)))
 }
 
-/// Tries the explicit path first, then falls back to config/config.yaml and config.yaml.
+/// Loads the explicit path, or else the first of config/config.yaml and config.yaml that exists.
 fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
-    let candidates: Vec<&Path> = match path {
-        Some(p) => vec![p],
-        None => vec![Path::new("config/config.yaml"), Path::new("config.yaml")],
-    };
+    match path {
+        Some(p) => load_first_config(&[p]),
+        None => load_first_config(&[Path::new("config/config.yaml"), Path::new("config.yaml")]),
+    }
+}
+
+/// Moves on to the next candidate only if a file does not exist, so mistakes in
+/// a file that does are reported.
+fn load_first_config(candidates: &[&Path]) -> anyhow::Result<Config> {
     let mut last_err = None;
     for p in candidates {
         match config::load(p) {
@@ -269,7 +274,15 @@ fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
                 info!(path = %p.display(), "loaded config");
                 return Ok(cfg);
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                let missing = e
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
+                last_err = Some(e);
+                if !missing {
+                    break;
+                }
+            }
         }
     }
     Err(last_err
@@ -370,6 +383,22 @@ mod tests {
             norm(&["srv", "-h", "-x", "--config=a.yaml", "plain"]),
             ["srv", "-h", "-x", "--config=a.yaml", "plain"]
         );
+    }
+
+    #[test]
+    fn config_fallback_skips_missing_files_but_not_broken_ones() {
+        let dir = std::env::temp_dir().join(format!("stargate-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [missing, broken, good] = ["missing", "broken", "good"].map(|n| dir.join(n));
+        std::fs::write(&broken, "server:\n  grpc_port: 1\n").unwrap();
+        std::fs::write(&good, "database:\n  path: x.db\n").unwrap();
+
+        let fallback = load_first_config(&[&missing, &good]);
+        let masked = load_first_config(&[&broken, &good]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(fallback.unwrap().database.path, "x.db");
+        assert!(format!("{:#}", masked.unwrap_err()).contains("grpc_port"));
     }
 
     #[test]

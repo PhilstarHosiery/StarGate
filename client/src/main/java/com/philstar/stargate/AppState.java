@@ -31,6 +31,7 @@ public class AppState {
 
     /** groupId → group name */
     private final Map<String, String> groupNames = new HashMap<>();
+    private Runnable onGroupsChanged = () -> {};
 
     private AppState() {}
 
@@ -80,12 +81,17 @@ public class AppState {
     }
 
     public void setSessions(List<ChatSession> list) {
-        for (ChatSession s : list) {
-            if (!s.getContactName().isEmpty()) {
-                contactNames.put(s.getContactPhone(), s.getContactName());
-            }
-        }
+        list.forEach(this::cacheContactName);
         sessions.setAll(list);
+    }
+
+    /** An empty name clears the cached one: the number may belong to someone new. */
+    private void cacheContactName(ChatSession s) {
+        if (s.getContactName().isEmpty()) {
+            contactNames.remove(s.getContactPhone());
+        } else {
+            contactNames.put(s.getContactPhone(), s.getContactName());
+        }
     }
 
     /**
@@ -94,9 +100,7 @@ public class AppState {
      * the list stays sorted with the most recently active session at the top.
      */
     public void replaceOrAddSession(ChatSession newSession) {
-        if (!newSession.getContactName().isEmpty()) {
-            contactNames.put(newSession.getContactPhone(), newSession.getContactName());
-        }
+        cacheContactName(newSession);
         for (int i = 0; i < sessions.size(); i++) {
             if (sessions.get(i).getSessionId().equals(newSession.getSessionId())) {
                 sessions.remove(i);
@@ -106,6 +110,17 @@ public class AppState {
         sessions.add(0, newSession);
     }
 
+    /** Replaces a listed session without changing its position; ignored if not listed. */
+    public void updateSession(ChatSession session) {
+        for (int i = 0; i < sessions.size(); i++) {
+            if (sessions.get(i).getSessionId().equals(session.getSessionId())) {
+                cacheContactName(session);
+                sessions.set(i, session);
+                return;
+            }
+        }
+    }
+
     public ChatSession getSelectedSession()            { return selectedSession; }
     public void setSelectedSession(ChatSession s)      { this.selectedSession = s; }
 
@@ -113,8 +128,15 @@ public class AppState {
     // Contact names
     // -------------------------------------------------------------------------
 
+    /** Renames the contact on every listed session. */
     public void setContactName(String phone, String name) {
         contactNames.put(phone, name);
+        for (int i = 0; i < sessions.size(); i++) {
+            ChatSession s = sessions.get(i);
+            if (s.getContactPhone().equals(phone)) {
+                sessions.set(i, s.toBuilder().setContactName(name).build());
+            }
+        }
     }
 
     /** Returns the assigned name if known, otherwise the phone number itself. */
@@ -132,6 +154,12 @@ public class AppState {
         for (Group g : groups) {
             groupNames.put(g.getId(), g.getName());
         }
+        onGroupsChanged.run();
+    }
+
+    /** Called on the FX thread whenever the group names are reloaded. */
+    public void setOnGroupsChanged(Runnable handler) {
+        onGroupsChanged = handler;
     }
 
     /** Returns the human-readable group name, or "Unassigned" if the id is empty. */
@@ -158,5 +186,6 @@ public class AppState {
         selectedSession = null;
         contactNames.clear();
         groupNames.clear();
+        onGroupsChanged = () -> {};
     }
 }

@@ -39,7 +39,15 @@ public class LoginController {
             @Override
             protected Void call() throws Exception {
                 GrpcClient grpc = new GrpcClient();
+                try {
+                    return signIn(grpc);
+                } catch (Exception e) {
+                    grpc.shutdown();
+                    throw e;
+                }
+            }
 
+            private Void signIn(GrpcClient grpc) {
                 LoginResponse resp = grpc.login(username, password);
                 if (!resp.getSuccess()) {
                     grpc.shutdown();
@@ -61,6 +69,7 @@ public class LoginController {
                     try {
                         StarGateApp.showMain();
                     } catch (Exception e) {
+                        state.reset();
                         errorLabel.setText("Failed to open main screen.");
                         loginButton.setDisable(false);
                     }

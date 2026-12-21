@@ -49,6 +49,8 @@ pub struct Message {
     pub session_id: String,
     pub direction: String, // "INBOUND" | "OUTBOUND"
     pub text: String,
-    pub sent_by_user_id: Option<String>,
+    pub sent_by_user_id: Option<String>, // None if inbound or the user was deleted
+    pub sent_by_username: Option<String>,
     pub timestamp: DateTime<Utc>,
+    pub delivery_status: Option<String>, // "PENDING" | "SENT" | "FAILED"; None if inbound or unknown
 }

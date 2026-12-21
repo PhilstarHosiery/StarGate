@@ -32,7 +32,7 @@ Centralized, real-time SMS Gateway for Philstar. Remote contacts text a central 
 - **User_Groups** — Access control mapping. `(user_id, group_id)`.
 - **Contacts** — `(contact_phone PK, name nullable, group_id nullable, assigned_sim NOT NULL DEFAULT 0)`.
 - **Sessions** — Conversation threads. `(session_id, contact_phone, status OPEN|CLOSED)`.
-- **Messages** — `(message_id, session_id, direction INBOUND|OUTBOUND, text, sent_by_user_id nullable, timestamp, gateway_message_id nullable unique)` — `gateway_message_id` is used for webhook deduplication.
+- **Messages** — `(message_id, session_id, direction INBOUND|OUTBOUND, text, sent_by_user_id nullable, sent_by_username nullable, timestamp, gateway_message_id nullable unique, delivery_status PENDING|SENT|FAILED nullable)` — `gateway_message_id` is used for webhook deduplication; `sent_by_username` is a snapshot, so history survives user deletion; `delivery_status` is set on outbound messages only.
 
 ## Core Workflows
 
@@ -45,7 +45,7 @@ Centralized, real-time SMS Gateway for Philstar. Remote contacts text a central 
 4. HR calls `RenameContact` and `AssignContact` → the backend updates the DB and pushes a `MessageEvent` to all users with permission to the newly assigned group.
 
 ### Outbound (Sticky SIM)
-- Each Contact has an `assigned_sim` (1 = Globe, 2 = Smart) set at creation time from whichever SIM received the first inbound message.
+- Each Contact has an `assigned_sim` (1 = Globe, 2 = Smart) set from whichever SIM received the first inbound message; 0 = not yet known (contact created by an outbound message).
 - Replies are sent via `SendReply` gRPC call → the backend POSTs to the SMS Gate / RUT241 API with the Contact's `assigned_sim`, avoiding cross-network fees.
 
 ### Real-Time Communication
@@ -65,10 +65,10 @@ Defined in `proto/stargate.proto`. The service is `StarGateCoreServer`.
 | `GetSessions` | Unary | All sessions the caller has access to |
 | `GetSession` | Unary | Single session by ID |
 | `GetMessages` | Unary | All messages in a session |
-| `SendReply` | Unary | Store outbound message, send via SMS gateway, broadcast to peers |
+| `SendReply` | Unary | Store outbound message (OPEN sessions only), send via SMS gateway, broadcast to peers |
 | `RenameContact` | Unary | Set display name on a contact |
 | `AssignContact` | Unary | Move contact to a group; broadcasts re-routing event |
-| `RetireContact` | Unary | Archive old contact (rename to `phone-old`), create fresh unknown contact |
+| `RetireContact` | Unary | Archive old contact (rename to `phone-old`, then `phone-old-2`, …) and close its session, create fresh unknown contact |
 | `CreateSession` | Unary | Start an outbound conversation to a new phone number |
 | `ListUsers` | Unary | Admin: all users with their group mappings |
 | `CreateUser` | Unary | Admin: add a new user |

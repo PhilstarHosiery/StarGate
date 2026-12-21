@@ -55,7 +55,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 | File | Responsibility |
 |------|---------------|
 | `src/main.rs` | Entry point: CLI flags, wires config, DB, SMS client, gRPC + HTTP servers, signals/shutdown |
-| `src/config.rs` | YAML config loader (`config/config.yaml` → `config.yaml` fallback); unknown keys are rejected |
+| `src/config.rs` | YAML config loader (`config/config.yaml`, or `config.yaml` if that does not exist); unknown keys are rejected |
 | `src/logging.rs` | tracing setup; log file that reopens on SIGHUP |
 | `src/models.rs` | Shared data structs (User, Contact, Group, Session, Message) |
 | `src/db.rs` | All database queries (sqlx/SQLite); runs embedded `migrations/*.sql` on startup |
@@ -71,7 +71,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 
 `webhook.rs` → `db.rs` (store message) → `streams.rs` `broadcast()` → gRPC `SubscribeToInbox` streams on connected clients.
 
-`server.rs` `send_reply()` follows the same path in reverse: store outbound message → `outbound.rs` `send()` → `broadcast()` to all *other* connected users so their UIs update.
+`server.rs` `send_reply()` follows the same path in reverse: store outbound message (`PENDING`) → `outbound.rs` `send()` → mark it `SENT` or `FAILED` → if sent, `broadcast()` to all *other* connected users so their UIs update.
 
 Each user has at most one stream; a new subscription for the same user replaces (and ends) the previous one. Events are queued per stream (bounded); if a client stops reading, further events to it are dropped with a warning.
 
