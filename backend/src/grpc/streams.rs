@@ -95,6 +95,11 @@ impl StreamManager {
             .retain(|session, c| c.user_id != user_id || Some(*session) == keep);
     }
 
+    #[cfg(test)]
+    pub fn connected_users(&self) -> Vec<String> {
+        self.lock().values().map(|c| c.user_id.clone()).collect()
+    }
+
     /// Ends every stream. Used on shutdown so the gRPC server can drain.
     pub fn close_all(&self) {
         self.lock().clear();

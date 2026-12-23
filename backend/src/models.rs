@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 
 /// A JavaFX operator who logs into the system.
@@ -40,6 +42,29 @@ pub struct UserWithGroups {
     pub username: String,
     pub has_global_access: bool,
     pub group_ids: Vec<String>,
+}
+
+/// A text from a phone's message store, to be imported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhoneText {
+    pub phone: String,
+    pub inbound: bool,
+    pub text: String,
+    /// When the phone received or sent it.
+    pub at: DateTime<Utc>,
+    /// Inbound only: when the network got it, which can be much earlier than `at`.
+    pub network_at: Option<DateTime<Utc>>,
+    pub delivery_status: Option<&'static str>, // as in Message
+}
+
+/// What `Db::import_texts` did.
+#[derive(Debug, Default)]
+pub struct ImportResult {
+    pub received: usize,
+    pub sent: usize,
+    pub already_stored: usize,
+    /// Groups of the contacts that got new messages; None for unassigned ones.
+    pub group_ids: HashSet<Option<String>>,
 }
 
 /// A single text sent or received within a Session.

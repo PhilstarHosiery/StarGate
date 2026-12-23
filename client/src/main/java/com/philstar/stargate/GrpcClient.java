@@ -1,7 +1,10 @@
 package com.philstar.stargate;
 
+import com.google.protobuf.ByteString;
 import com.philstar.stargate.proto.*;
 import io.grpc.*;
+import io.grpc.stub.ClientCallStreamObserver;
+import io.grpc.stub.ClientResponseObserver;
 import io.grpc.stub.StreamObserver;
 
 import java.io.IOException;
@@ -9,6 +12,9 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 public class GrpcClient {
@@ -224,6 +230,60 @@ public class GrpcClient {
                 .setSince(since.toString())
                 .setUntil(until.toString())
                 .build());
+    }
+
+    /**
+     * Uploads the messages.ndjson of an SMS Import / Export file; see ImportMessages
+     * in the proto. Blocks until the server has stored the missing texts.
+     */
+    public ImportResponse importMessages(InputStream ndjson) throws IOException, InterruptedException {
+        ImportUpload upload = new ImportUpload();
+        async.importMessages(upload);
+        return upload.send(ndjson);
+    }
+
+    /** Sends no faster than the server reads, so that a large file is not held in memory. */
+    private static class ImportUpload implements ClientResponseObserver<ImportChunk, ImportResponse> {
+        private static final int CHUNK_SIZE = 64 * 1024;
+
+        private final CompletableFuture<ImportResponse> response = new CompletableFuture<>();
+        private final Semaphore wake = new Semaphore(0);
+        private ClientCallStreamObserver<ImportChunk> request;
+
+        @Override public void beforeStart(ClientCallStreamObserver<ImportChunk> request) {
+            this.request = request;
+            request.setOnReadyHandler(wake::release);
+        }
+        @Override public void onNext(ImportResponse value) { response.complete(value); }
+        @Override public void onError(Throwable t) {
+            response.completeExceptionally(t);
+            wake.release();
+        }
+        @Override public void onCompleted() {
+            response.completeExceptionally(new IOException("The server sent no answer"));
+            wake.release();
+        }
+
+        ImportResponse send(InputStream in) throws IOException, InterruptedException {
+            try {
+                byte[] chunk;
+                // The server may answer early, when it rejects the file.
+                while (!response.isDone() && (chunk = in.readNBytes(CHUNK_SIZE)).length > 0) {
+                    while (!request.isReady() && !response.isDone()) wake.acquire();
+                    if (response.isDone()) break;
+                    request.onNext(ImportChunk.newBuilder().setData(ByteString.copyFrom(chunk)).build());
+                }
+            } catch (IOException | InterruptedException e) {
+                request.cancel("Upload aborted", e); // the server then stores nothing
+                throw e;
+            }
+            if (!response.isDone()) request.onCompleted();
+            try {
+                return response.get();
+            } catch (ExecutionException e) {
+                throw new IOException(e.getCause().getMessage(), e.getCause());
+            }
+        }
     }
 
     /** @param onSubscribed called on a gRPC thread once the server is sending events */

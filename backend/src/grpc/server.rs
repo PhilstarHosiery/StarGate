@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use tokio_stream::{Stream, StreamExt};
 use tonic::metadata::MetadataMap;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
 use super::auth::{TokenHash, TokenStore, bearer_token, hash};
@@ -15,6 +17,7 @@ use crate::pb;
 use crate::pb::star_gate_core_server::StarGateCore;
 use crate::phone;
 use crate::sms::OutboundClient;
+use crate::sms::import::{self, ImportError};
 
 type RpcResult<T> = Result<Response<T>, Status>;
 
@@ -104,6 +107,56 @@ impl StarGateService {
         Ok((session, contact))
     }
 
+    /// Reads an uploaded export, stores what is missing and makes the clients
+    /// that can see it reload: there may be far too many texts to push.
+    async fn import(
+        &self,
+        caller: &User,
+        mut chunks: impl Stream<Item = Result<pb::ImportChunk, Status>> + Unpin,
+    ) -> Result<pb::ImportResponse, Status> {
+        let mut export = import::Parser::default();
+        while let Some(chunk) = chunks.next().await {
+            if let Err(e) = export.push(&chunk?.data) {
+                return import_failed(e);
+            }
+        }
+        let (result, not_supported) = match export.finish(&self.db).await {
+            Ok(done) => done,
+            Err(e) => return import_failed(e),
+        };
+        info!(
+            received = result.received, sent = result.sent,
+            already_stored = result.already_stored, not_supported,
+            by = %caller.user_id, "admin: ImportMessages"
+        );
+
+        // The texts are stored; clients that are missed see them on reload.
+        let mut viewers = HashSet::new();
+        for group_id in &result.group_ids {
+            match self
+                .db
+                .get_users_with_access_to_group(group_id.as_deref())
+                .await
+            {
+                Ok(users) => viewers.extend(users),
+                Err(e) => error!(err = %e, "ImportMessages: users with access lookup failed"),
+            }
+        }
+        for user_id in &viewers {
+            self.streams.close_user(user_id, None);
+        }
+
+        let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        Ok(pb::ImportResponse {
+            success: true,
+            error_message: String::new(),
+            added_received: count(result.received),
+            added_sent: count(result.sent),
+            already_stored: count(result.already_stored),
+            not_supported: count(not_supported),
+        })
+    }
+
     /// Builds the wire session, resolving the contact's group and name.
     async fn chat_session(&self, session: Session, op: &str) -> pb::ChatSession {
         let contact = match self.db.get_contact_by_phone(&session.contact_phone).await {
@@ -141,6 +194,16 @@ fn ok() -> pb::ActionResponse {
     pb::ActionResponse {
         success: true,
         error_message: String::new(),
+    }
+}
+
+fn import_failed(e: ImportError) -> Result<pb::ImportResponse, Status> {
+    match e {
+        ImportError::Db(e) => Err(internal("ImportMessages", e)),
+        e => Ok(pb::ImportResponse {
+            error_message: e.to_string(),
+            ..Default::default()
+        }),
     }
 }
 
@@ -684,6 +747,15 @@ impl StarGateCore for StarGateService {
         Ok(Response::new(ok()))
     }
 
+    async fn import_messages(
+        &self,
+        request: Request<Streaming<pb::ImportChunk>>,
+    ) -> RpcResult<pb::ImportResponse> {
+        let caller = self.authenticate_admin(request.metadata()).await?;
+        let response = self.import(&caller, request.into_inner()).await?;
+        Ok(Response::new(response))
+    }
+
     async fn set_user_permissions(
         &self,
         request: Request<pb::SetPermissionsRequest>,
@@ -1056,6 +1128,53 @@ mod tests {
         );
         let reversed = resend(&f.hr, day2, day1).await.unwrap().into_inner();
         assert!(!reversed.success);
+    }
+
+    #[tokio::test]
+    async fn import_stores_texts_and_makes_only_their_viewers_reload() {
+        let f = fixture().await;
+        let user = async |token: &str| {
+            let request = req(token, ());
+            f.svc.authenticate(request.metadata()).await.unwrap()
+        };
+        let (hr, w, l) = (
+            user(&f.hr).await,
+            user(&f.welding).await,
+            user(&f.logistics).await,
+        );
+        let mut hr_inbox = f.svc.streams.register(&hr.user_id, [1; 32]);
+        let mut w_inbox = f.svc.streams.register(&w.user_id, [2; 32]);
+        let _l_inbox = f.svc.streams.register(&l.user_id, [3; 32]);
+
+        let file =
+            format!(r#"{{"address":"{WELDER}","body":"hi","type":"1","date":"1775000000000"}}"#);
+        let upload = async |data: &str| {
+            // Split mid-line, as the client does.
+            let (a, b) = data.as_bytes().split_at(data.len() / 2);
+            let chunks = [a, b].map(|part| {
+                Ok(pb::ImportChunk {
+                    data: part.to_vec(),
+                })
+            });
+            f.svc.import(&hr, tokio_stream::iter(chunks)).await.unwrap()
+        };
+
+        let bad = upload(&format!("{file}\nnot json")).await;
+        assert!(!bad.success && !bad.error_message.is_empty());
+        let messages = || f.svc.db.get_messages_by_session(&f.welder_session);
+        assert!(messages().await.unwrap().is_empty(), "all or nothing");
+
+        let done = upload(&file).await;
+        assert!(done.success);
+        assert_eq!((done.added_received, done.already_stored), (1, 0));
+        assert_eq!(messages().await.unwrap().len(), 1);
+        assert!(hr_inbox.next().await.is_none());
+        assert!(w_inbox.next().await.is_none());
+        let still_open = f.svc.streams.connected_users();
+        assert_eq!(still_open, [l.user_id]);
+
+        let again = upload(&file).await;
+        assert_eq!((again.added_received, again.already_stored), (0, 1));
     }
 
     #[tokio::test]

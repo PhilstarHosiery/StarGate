@@ -1,8 +1,10 @@
 package com.philstar.stargate.controllers;
 
 import com.philstar.stargate.AppState;
+import com.philstar.stargate.MessageExport;
 import com.philstar.stargate.proto.ActionResponse;
 import com.philstar.stargate.proto.Group;
+import com.philstar.stargate.proto.ImportResponse;
 import com.philstar.stargate.proto.UserInfo;
 import javafx.application.Platform;
 import javafx.beans.property.BooleanProperty;
@@ -14,8 +16,10 @@ import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.control.cell.CheckBoxListCell;
+import javafx.stage.FileChooser;
 import javafx.util.StringConverter;
 
+import java.io.File;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -49,6 +53,8 @@ public class AdminController {
     @FXML private DatePicker                    resendTo;
     @FXML private Button                        resendButton;
     @FXML private Label                         resendStatus;
+    @FXML private Button                        importButton;
+    @FXML private Label                         importStatus;
 
     private final ObservableList<Group>    groups = FXCollections.observableArrayList();
     private final ObservableList<UserInfo> users  = FXCollections.observableArrayList();
@@ -370,7 +376,7 @@ public class AdminController {
             resendButton.setDisable(false);
             ActionResponse resp = task.getValue();
             resendStatus.setText(resp.getSuccess()
-                    ? "The phone is resending its texts. Missing ones will appear in their conversations."
+                    ? "The phone is resending its received texts. Missing ones will appear in their conversations."
                     : resp.getErrorMessage());
         });
         task.setOnFailed(e -> {
@@ -378,6 +384,49 @@ public class AdminController {
             resendStatus.setText("Failed: " + task.getException().getMessage());
         });
         bg(task);
+    }
+
+    @FXML
+    private void onImportFile() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Choose Exported Messages");
+        chooser.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("SMS Import / Export messages", "*.zip", "*.ndjson"),
+                new FileChooser.ExtensionFilter("All files", "*.*"));
+        File file = chooser.showOpenDialog(importButton.getScene().getWindow());
+        if (file == null) return;
+
+        AppState state = AppState.get();
+        Task<ImportResponse> task = new Task<>() {
+            @Override protected ImportResponse call() throws Exception {
+                try (MessageExport export = MessageExport.open(file)) {
+                    return state.getGrpc().importMessages(export.messages());
+                }
+            }
+        };
+        importButton.setDisable(true);
+        importStatus.setText("Importing " + file.getName() + "…");
+        task.setOnSucceeded(e -> {
+            importButton.setDisable(false);
+            importStatus.setText(describe(task.getValue()));
+        });
+        task.setOnFailed(e -> {
+            importButton.setDisable(false);
+            importStatus.setText("Failed: " + task.getException().getMessage()
+                    + "\nTrying again is safe.");
+        });
+        bg(task);
+    }
+
+    private static String describe(ImportResponse resp) {
+        if (!resp.getSuccess()) return resp.getErrorMessage() + " Nothing was imported.";
+        String text = "Added %,d received and %,d sent. Skipped %,d already in StarGate.".formatted(
+                resp.getAddedReceived(), resp.getAddedSent(), resp.getAlreadyStored());
+        if (resp.getNotSupported() > 0) {
+            text += " Left out %,d that are not plain sent or received texts (MMS, group texts, drafts, unsent)."
+                    .formatted(resp.getNotSupported());
+        }
+        return text;
     }
 
     // -------------------------------------------------------------------------

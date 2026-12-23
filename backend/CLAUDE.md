@@ -65,6 +65,7 @@ The backend is a single Rust (tokio) binary that runs two servers concurrently:
 | `src/grpc/auth.rs` | `TokenStore` — session tokens issued by `Login` |
 | `src/grpc/streams.rs` | `StreamManager` — thread-safe map of active `SubscribeToInbox` streams |
 | `src/sms/webhook.rs` | HTTP router: SMS Gate webhooks (inbound SMS, delivery reports) + `/healthz` |
+| `src/sms/import.rs` | Parses SMS Import / Export message files |
 | `src/sms/outbound.rs` | Sends outbound SMS / registers the webhook via the SMS Gate REST API |
 | `build.rs` | Generates the `pb` module from the proto — do not hand-edit generated code |
 
@@ -89,6 +90,8 @@ RPCs that touch a contact or session load it through `accessible_contact()` / `a
 `create_message()` accepts an optional `gateway_message_id`. SMS Gate's ID is only a 32-bit hash and not unique across messages, so the unique index covers `(gateway_message_id, text)`; duplicate webhook deliveries are silently ignored with an `INSERT OR IGNORE`.
 
 `ResendInbox` (Admin Panel → Missed Texts) makes SMS Gate emit `sms:received` again for the phone's inbox. SMS Gate gives those a different ID from the original webhook, so inbound messages more than 2 minutes old are also skipped if `has_inbound_copy()` finds the same number and text within 2 minutes. SMS Gate versions newer than 1.55.1 may skip texts they have already processed.
+
+`ImportMessages` (same tab) takes the `messages.ndjson` of an SMS Import / Export v2 ZIP, which the client extracts. `import_texts()` compares number, direction, text and time, within 2 minutes, or up to 1 hour later for sent texts the phone was slow to send. Received texts are compared by both phone time and network time, since webhooks store the latter. Each stored message matches only one text in the file. New texts go to the contact's open session in one transaction. Rather than pushing events, the server ends the inbox streams of everyone who can see an affected conversation, so their clients reconnect and reload.
 
 ### Database notes
 

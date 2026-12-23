@@ -67,6 +67,13 @@ service StarGateCore {
   // When the latest stored inbound message was received — the suggested start
   // for ResendInbox.
   rpc GetLatestInbound(Empty) returns (LatestInboundResponse);
+
+  // Add received and sent texts from an export of the "SMS Import / Export"
+  // Android app: the contents of its messages.ndjson, in pieces of any size.
+  // Texts already stored are skipped and nothing is changed or deleted. All or
+  // nothing: a file that cannot be read adds no texts. Clients that can see an
+  // affected conversation have their inbox stream ended, so that they reload.
+  rpc ImportMessages(stream ImportChunk) returns (ImportResponse);
 }
 
 // -----------------------------------------------------------------------------
@@ -123,7 +130,7 @@ message Message {
   string text              = 4;
   string sent_by_user_id   = 5;  // empty if inbound or the user was deleted
   string timestamp         = 6;  // ISO 8601
-  string sent_by_username  = 7;  // empty if inbound
+  string sent_by_username  = 7;  // empty if inbound or imported
   // Outbound only: "PENDING" | "SENT" (accepted by the SMS gateway) |
   // "DELIVERED" (confirmed by the recipient's network) | "FAILED".
   // Empty if inbound, or stored before delivery status was recorded.
@@ -253,6 +260,19 @@ message LatestInboundResponse {
 message ResendInboxRequest {
   string since = 1;  // ISO 8601
   string until = 2;  // ISO 8601
+}
+
+message ImportChunk {
+  bytes data = 1;
+}
+
+message ImportResponse {
+  bool   success          = 1;
+  string error_message    = 2;
+  int32  added_received   = 3;
+  int32  added_sent       = 4;
+  int32  already_stored   = 5;
+  int32  not_supported    = 6;  // MMS, drafts, unsent texts, empty texts, group texts
 }
 
 message SetPermissionsRequest {

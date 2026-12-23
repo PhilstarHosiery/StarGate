@@ -236,7 +236,7 @@ async fn handle_received(st: &WebhookState, payload: SmsGatePayload) -> Reply {
 /// The number a sender's contact is stored under: E.164 where possible. Short
 /// codes and names ("GLOBE") are kept as they are, and so are numbers that
 /// already have a contact from before normalization.
-async fn contact_phone(db: &Db, sender: String) -> Result<String, DbError> {
+pub(super) async fn contact_phone(db: &Db, sender: String) -> Result<String, DbError> {
     match phone::normalize(&sender) {
         Some(phone) if phone != sender && db.get_contact_by_phone(&sender).await?.is_none() => {
             Ok(phone)

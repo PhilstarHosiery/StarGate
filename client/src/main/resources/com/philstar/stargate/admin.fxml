@@ -106,22 +106,44 @@
             <!-- Missed Texts                                                  -->
             <!-- ============================================================ -->
             <Tab text="Missed Texts">
-                <VBox spacing="12">
-                    <padding><Insets top="16" right="16" bottom="16" left="16"/></padding>
+                <ScrollPane fitToWidth="true">
+                    <VBox spacing="16">
+                        <padding><Insets top="16" right="16" bottom="16" left="16"/></padding>
 
-                    <Label wrapText="true"
-                           text="Ask the gateway phone to send its texts from these days again. Texts already in StarGate are skipped. Only texts still in the phone's inbox can be recovered."/>
+                        <Label wrapText="true"
+                               text="Two ways to recover texts that never reached StarGate. Both skip texts already in StarGate, and neither changes or deletes existing messages."/>
 
-                    <HBox spacing="8" alignment="CENTER_LEFT">
-                        <Label text="From"/>
-                        <DatePicker fx:id="resendFrom" prefWidth="140"/>
-                        <Label text="To"/>
-                        <DatePicker fx:id="resendTo" prefWidth="140"/>
-                        <Button fx:id="resendButton" text="Resend from Phone" onAction="#onResendInbox"/>
-                    </HBox>
+                        <TitledPane text="Option 1: Resend from the gateway phone (received texts only)" collapsible="false">
+                            <VBox spacing="12">
+                                <padding><Insets top="12" right="12" bottom="12" left="12"/></padding>
+                                <Label wrapText="true" style="-fx-font-weight: bold;"
+                                       text="Only incoming messages are imported. Texts sent from the phone are not."/>
+                                <Label wrapText="true"
+                                       text="Asks the gateway phone to send the texts in its inbox from these days again. Only texts still in the phone's inbox can be recovered."/>
+                                <HBox spacing="8" alignment="CENTER_LEFT">
+                                    <Label text="From"/>
+                                    <DatePicker fx:id="resendFrom" prefWidth="140"/>
+                                    <Label text="To"/>
+                                    <DatePicker fx:id="resendTo" prefWidth="140"/>
+                                    <Button fx:id="resendButton" text="Resend from Phone" onAction="#onResendInbox"/>
+                                </HBox>
+                                <Label fx:id="resendStatus" wrapText="true"/>
+                            </VBox>
+                        </TitledPane>
 
-                    <Label fx:id="resendStatus" wrapText="true"/>
-                </VBox>
+                        <TitledPane text="Option 2: Upload an exported file (received and sent texts)" collapsible="false">
+                            <VBox spacing="12">
+                                <padding><Insets top="12" right="12" bottom="12" left="12"/></padding>
+                                <Label wrapText="true" style="-fx-font-weight: bold;"
+                                       text="Both incoming and outgoing messages are imported."/>
+                                <Label wrapText="true"
+                                       text="In the SMS Import / Export app on the phone, tap Export Messages (without encryption), copy the ZIP file to this computer, then choose it here. Pictures and other MMS are not imported."/>
+                                <Button fx:id="importButton" text="Choose File and Import…" onAction="#onImportFile"/>
+                                <Label fx:id="importStatus" wrapText="true"/>
+                            </VBox>
+                        </TitledPane>
+                    </VBox>
+                </ScrollPane>
             </Tab>
 
         </TabPane>

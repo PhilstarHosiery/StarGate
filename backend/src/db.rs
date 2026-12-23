@@ -3,9 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+};
 
-use crate::models::{Contact, Group, Message, Session, User, UserWithGroups};
+use crate::models::{
+    Contact, Group, ImportResult, Message, PhoneText, Session, User, UserWithGroups,
+};
 
 /// Embedded migrations, applied in order and tracked in `schema_migrations`
 /// (the same table the Go backend used, so existing databases carry over).
@@ -56,6 +60,13 @@ impl DbError {
         matches!(self, Self::Sql(sqlx::Error::Database(e)) if e.is_unique_violation())
     }
 }
+
+/// How far apart the phone's and our time for the same message can be.
+const IMPORT_WINDOW: TimeDelta = TimeDelta::minutes(2);
+
+/// Our time for a sent message is when it was handed to the phone, which may
+/// have sent it later, e.g. when it had no signal.
+const IMPORT_SEND_DELAY: TimeDelta = TimeDelta::hours(1);
 
 pub type Result<T> = std::result::Result<T, DbError>;
 
@@ -299,47 +310,9 @@ impl Db {
     /// messages from a new number end up in the same session.
     pub async fn resolve_inbound(&self, phone: &str, sim: i64) -> Result<(Contact, Session)> {
         let mut tx = self.pool.begin().await?;
-        // Starting with a write takes the write lock up front.
-        sqlx::query(
-            "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, NULL, NULL, ?)
-             ON CONFLICT (contact_phone) DO UPDATE SET assigned_sim = excluded.assigned_sim
-             WHERE contacts.assigned_sim = 0",
-        )
-        .bind(phone)
-        .bind(sim)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO sessions (session_id, contact_phone, status) VALUES (?, ?, 'OPEN')
-             ON CONFLICT (contact_phone) WHERE status = 'OPEN' DO NOTHING",
-        )
-        .bind(new_id())
-        .bind(phone)
-        .execute(&mut *tx)
-        .await?;
-
-        let (name, group_id, assigned_sim): ContactRow = sqlx::query_as(
-            "SELECT name, group_id, assigned_sim FROM contacts WHERE contact_phone = ?",
-        )
-        .bind(phone)
-        .fetch_one(&mut *tx)
-        .await?;
-        let session: SessionRow = sqlx::query_as(
-            "SELECT session_id, contact_phone, status FROM sessions
-             WHERE contact_phone = ? AND status = 'OPEN'",
-        )
-        .bind(phone)
-        .fetch_one(&mut *tx)
-        .await?;
+        let resolved = resolve_contact(&mut tx, phone, sim).await?;
         tx.commit().await?;
-        Ok((
-            Contact {
-                name,
-                group_id,
-                assigned_sim,
-            },
-            session_from_row(session),
-        ))
+        Ok(resolved)
     }
 
     // -------------------------------------------------------------------------
@@ -459,6 +432,69 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(found)
+    }
+
+    /// Adds texts from a phone's message store, creating contacts as needed, and
+    /// skips those already stored. Each stored message accounts for only one
+    /// text, so quick repeats ("ok", "ok") are not lost. Atomic; existing
+    /// messages are never changed.
+    pub async fn import_texts(&self, texts: Vec<PhoneText>) -> Result<ImportResult> {
+        let mut result = ImportResult::default();
+        let mut by_phone: HashMap<String, Vec<PhoneText>> = HashMap::new();
+        for text in texts {
+            by_phone.entry(text.phone.clone()).or_default().push(text);
+        }
+
+        // Take the write lock up front, so nothing is stored between the
+        // comparison and the inserts.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for (phone, texts) in by_phone {
+            // strftime also reads legacy timestamps; archived conversations count too.
+            let stored: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT m.direction, m.text, CAST(strftime('%s', m.timestamp) AS INTEGER)
+                 FROM messages m
+                 JOIN sessions s ON s.session_id = m.session_id
+                 WHERE s.contact_phone = ?1
+                    OR substr(s.contact_phone, 1, length(?1) + 4) = ?1 || '-old'",
+            )
+            .bind(&phone)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let total = texts.len();
+            let missing = missing_texts(texts, &stored);
+            result.already_stored += total - missing.len();
+            if missing.is_empty() {
+                continue;
+            }
+
+            // The export does not say which SIM slot was used, so a new contact
+            // gets its SIM from the next text received.
+            let (contact, session) = resolve_contact(&mut tx, &phone, 0).await?;
+            result.group_ids.insert(contact.group_id);
+            for text in missing {
+                sqlx::query(
+                    "INSERT INTO messages
+                       (message_id, session_id, direction, text, timestamp, delivery_status)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id())
+                .bind(&session.session_id)
+                .bind(direction(&text))
+                .bind(&text.text)
+                .bind(format_timestamp(text.at))
+                .bind(text.delivery_status)
+                .execute(&mut *tx)
+                .await?;
+                if text.inbound {
+                    result.received += 1;
+                } else {
+                    result.sent += 1;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(result)
     }
 
     /// Records the outcome of handing a message to the gateway: "SENT" or
@@ -829,6 +865,107 @@ impl Db {
     }
 }
 
+/// See `Db::resolve_inbound`. Call within a transaction.
+async fn resolve_contact(
+    conn: &mut SqliteConnection,
+    phone: &str,
+    sim: i64,
+) -> Result<(Contact, Session)> {
+    // Starting with a write takes the write lock up front.
+    sqlx::query(
+        "INSERT INTO contacts (contact_phone, name, group_id, assigned_sim) VALUES (?, NULL, NULL, ?)
+         ON CONFLICT (contact_phone) DO UPDATE SET assigned_sim = excluded.assigned_sim
+         WHERE contacts.assigned_sim = 0",
+    )
+    .bind(phone)
+    .bind(sim)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO sessions (session_id, contact_phone, status) VALUES (?, ?, 'OPEN')
+         ON CONFLICT (contact_phone) WHERE status = 'OPEN' DO NOTHING",
+    )
+    .bind(new_id())
+    .bind(phone)
+    .execute(&mut *conn)
+    .await?;
+
+    let (name, group_id, assigned_sim): ContactRow =
+        sqlx::query_as("SELECT name, group_id, assigned_sim FROM contacts WHERE contact_phone = ?")
+            .bind(phone)
+            .fetch_one(&mut *conn)
+            .await?;
+    let session: SessionRow = sqlx::query_as(
+        "SELECT session_id, contact_phone, status FROM sessions
+         WHERE contact_phone = ? AND status = 'OPEN'",
+    )
+    .bind(phone)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((
+        Contact {
+            name,
+            group_id,
+            assigned_sim,
+        },
+        session_from_row(session),
+    ))
+}
+
+fn direction(text: &PhoneText) -> &'static str {
+    if text.inbound { "INBOUND" } else { "OUTBOUND" }
+}
+
+/// The texts of one contact that are not among the `stored` messages (direction,
+/// text, Unix time), oldest first. Pairs up the closest times first.
+fn missing_texts(mut texts: Vec<PhoneText>, stored: &[(String, String, i64)]) -> Vec<PhoneText> {
+    texts.sort_by_key(|t| t.at); // stable
+    // The same message twice in the file.
+    let mut seen = HashSet::new();
+    texts.retain(|t| seen.insert((t.inbound, t.text.clone(), t.at)));
+
+    let mut stored_times: HashMap<(&str, &str), Vec<(usize, i64)>> = HashMap::new();
+    for (i, (direction, text, at)) in stored.iter().enumerate() {
+        let times = stored_times.entry((direction, text)).or_default();
+        times.push((i, *at));
+    }
+    let mut pairs = Vec::new(); // (seconds apart, text, stored)
+    for (t, text) in texts.iter().enumerate() {
+        let Some(times) = stored_times.get(&(direction(text), text.text.as_str())) else {
+            continue;
+        };
+        let latest = if text.inbound {
+            IMPORT_WINDOW
+        } else {
+            IMPORT_SEND_DELAY
+        };
+        for &(s, stored_at) in times {
+            let apart = [Some(text.at), text.network_at]
+                .into_iter()
+                .flatten()
+                .map(|at| at.timestamp() - stored_at)
+                .filter(|d| (-IMPORT_WINDOW.num_seconds()..=latest.num_seconds()).contains(d))
+                .map(i64::abs)
+                .min();
+            if let Some(apart) = apart {
+                pairs.push((apart, t, s));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut text_found = vec![false; texts.len()];
+    let mut stored_used = vec![false; stored.len()];
+    for (_, t, s) in pairs {
+        if !text_found[t] && !stored_used[s] {
+            text_found[t] = true;
+            stored_used[s] = true;
+        }
+    }
+    let mut found = text_found.into_iter();
+    texts.retain(|_| !found.next().unwrap_or(false));
+    texts
+}
+
 fn session_from_row((session_id, contact_phone, status): SessionRow) -> Session {
     Session {
         session_id,
@@ -1008,6 +1145,89 @@ mod tests {
 
         db.retire_contact(phone).await.unwrap();
         assert!(copy(phone, "hi", 5).await, "archived conversation");
+    }
+
+    fn phone_text(inbound: bool, text: &str, at: DateTime<Utc>) -> PhoneText {
+        PhoneText {
+            phone: "+639170000000".to_string(),
+            inbound,
+            text: text.to_string(),
+            at,
+            network_at: None,
+            delivery_status: (!inbound).then_some("SENT"),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_adds_only_missing_texts_and_changes_nothing_else() {
+        let db = test_db().await;
+        let phone = "+639170000000";
+        let user = db.create_user("maria", "x", true).await.unwrap();
+        let (_, session) = db.resolve_inbound(phone, 2).await.unwrap();
+        let id = &session.session_id;
+        let at = parse_timestamp("2026-04-01 10:00:00");
+        let secs = TimeDelta::seconds;
+        for (direction, text, by) in [
+            ("INBOUND", "ok", None),
+            ("INBOUND", "phone was off", None),
+            ("OUTBOUND", "hello", Some(user.as_str())),
+        ] {
+            db.create_message(id, direction, text, by, None, at)
+                .await
+                .unwrap();
+        }
+        let before = db.get_messages_by_session(id).await.unwrap();
+
+        let mut delayed = phone_text(true, "phone was off", at + TimeDelta::hours(9));
+        delayed.network_at = Some(at + secs(1));
+        let texts = vec![
+            phone_text(true, "ok", at - secs(30)), // a separate, earlier "ok"
+            phone_text(true, "ok", at + secs(3)),
+            phone_text(true, "ok", at + secs(3)), // twice in the file
+            delayed,
+            phone_text(false, "hello", at + TimeDelta::minutes(20)), // sent late
+            phone_text(true, "hello", at),                           // other direction
+            phone_text(false, "from the phone", at + secs(60)),
+        ];
+        let result = db.import_texts(texts.clone()).await.unwrap();
+        assert_eq!((result.received, result.sent), (2, 1));
+        assert_eq!(result.already_stored, 4);
+        assert_eq!(result.group_ids, HashSet::from([None]));
+
+        let after = db.get_messages_by_session(id).await.unwrap();
+        assert_eq!(after.len(), before.len() + 3);
+        for old in &before {
+            let kept = after.iter().find(|m| m.message_id == old.message_id);
+            assert_eq!(format!("{:?}", kept.unwrap()), format!("{old:?}"));
+        }
+        assert_eq!(after[0].text, "ok");
+        assert_eq!(after[0].timestamp, at - secs(30));
+        let sent = after.last().unwrap();
+        assert_eq!(sent.text, "from the phone");
+        assert_eq!(sent.delivery_status.as_deref(), Some("SENT"));
+
+        let again = db.import_texts(texts.clone()).await.unwrap();
+        assert_eq!((again.received, again.sent), (0, 0));
+        assert_eq!(again.already_stored, 7);
+
+        db.retire_contact(phone).await.unwrap();
+        let archived = db.import_texts(texts).await.unwrap();
+        assert_eq!(archived.already_stored, 7);
+        let contact = db.get_contact_by_phone(phone).await.unwrap().unwrap();
+        assert_eq!(contact.assigned_sim, 2);
+    }
+
+    #[tokio::test]
+    async fn imported_contact_gets_its_sim_from_the_next_text() {
+        let db = test_db().await;
+        let phone = "+639170000000";
+        db.import_texts(vec![phone_text(true, "hi", Utc::now())])
+            .await
+            .unwrap();
+        let contact = db.get_contact_by_phone(phone).await.unwrap().unwrap();
+        assert_eq!((contact.assigned_sim, contact.group_id), (0, None));
+        let (contact, _) = db.resolve_inbound(phone, 2).await.unwrap();
+        assert_eq!(contact.assigned_sim, 2);
     }
 
     #[tokio::test]
