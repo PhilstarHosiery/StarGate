@@ -196,11 +196,6 @@
     -fx-font-weight: bold;
 }
 
-.status-open {
-    -fx-background-color: #1d6b3e;
-    -fx-text-fill: #4ade80;
-}
-
 .status-closed {
     -fx-background-color: #333;
     -fx-text-fill: #888;

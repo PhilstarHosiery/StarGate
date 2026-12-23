@@ -13,9 +13,10 @@ import javafx.scene.layout.VBox;
 /**
  * Custom ListCell that renders a conversation session:
  *   ┌──────────────────────────────────────┐
- *   │ Contact name / phone       [OPEN]    │
+ *   │ Contact name / phone      [CLOSED]   │
  *   │ Group name                           │
  *   └──────────────────────────────────────┘
+ * The status is shown only if the session is not open.
  */
 public class SessionCell extends ListCell<ChatSession> {
 
@@ -31,7 +32,7 @@ public class SessionCell extends ListCell<ChatSession> {
         HBox.setHgrow(nameLabel, Priority.ALWAYS);
 
         statusLabel = new Label();
-        statusLabel.getStyleClass().add("session-status");
+        statusLabel.getStyleClass().addAll("session-status", "status-closed");
 
         HBox header = new HBox(nameLabel, new Region(), statusLabel);
         HBox.setHgrow(header.getChildren().get(1), Priority.ALWAYS);
@@ -66,11 +67,11 @@ public class SessionCell extends ListCell<ChatSession> {
         phoneLabel.setManaged(hasName);
         phoneLabel.setVisible(hasName);
         groupLabel.setText(state.getGroupName(session.getGroupId()));
-        statusLabel.setText(session.getStatus());
 
-        statusLabel.getStyleClass().removeAll("status-open", "status-closed");
-        statusLabel.getStyleClass().add(
-                "OPEN".equals(session.getStatus()) ? "status-open" : "status-closed");
+        boolean open = "OPEN".equals(session.getStatus());
+        statusLabel.setText(session.getStatus());
+        statusLabel.setManaged(!open);
+        statusLabel.setVisible(!open);
 
         setGraphic(root);
     }
