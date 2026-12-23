@@ -3,6 +3,7 @@ package com.philstar.stargate.ui;
 import com.philstar.stargate.AppState;
 import com.philstar.stargate.proto.ChatSession;
 import javafx.geometry.Insets;
+import javafx.geometry.Pos;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.layout.HBox;
@@ -19,6 +20,12 @@ import javafx.scene.layout.VBox;
  * The status is shown only if the session is not open.
  */
 public class SessionCell extends ListCell<ChatSession> {
+
+    /**
+     * Fits all three lines. Rows of different heights make the ListView guess
+     * where they are, which makes a long list jump near its end.
+     */
+    public static final double HEIGHT = 74;
 
     private final VBox  root;
     private final Label nameLabel;
@@ -47,6 +54,7 @@ public class SessionCell extends ListCell<ChatSession> {
         root = new VBox(2, header, phoneLabel, groupLabel);
         root.setPadding(new Insets(8, 12, 8, 12));
         root.setMaxWidth(Double.MAX_VALUE);
+        root.setAlignment(Pos.CENTER_LEFT); // contacts without a name have two lines
     }
 
     @Override

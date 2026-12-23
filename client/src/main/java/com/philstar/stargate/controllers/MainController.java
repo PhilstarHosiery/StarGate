@@ -112,6 +112,7 @@ public class MainController {
         }
 
         sessionList.setCellFactory(lv -> new SessionCell());
+        sessionList.setFixedCellSize(SessionCell.HEIGHT);
 
         FilteredList<ChatSession> filteredSessions = new FilteredList<>(state.getSessions());
         searchField.textProperty().addListener((obs, oldVal, newVal) -> {
