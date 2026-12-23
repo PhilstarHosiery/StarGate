@@ -93,6 +93,10 @@ public class MainController {
     private static final Duration MIN_RECONNECT_DELAY = Duration.seconds(1);
     private static final Duration MAX_RECONNECT_DELAY = Duration.seconds(30);
     private Duration reconnectDelay = MIN_RECONNECT_DELAY;
+    /** Reloads the session list once, after a burst of late texts. */
+    private final PauseTransition reloadDelay = new PauseTransition(Duration.millis(500));
+    /** Counts sessions added or moved, to notice a list that was outdated when it arrived. */
+    private int listChanges;
     /** The inbox stream is open. */
     private boolean connected;
 
@@ -131,6 +135,7 @@ public class MainController {
             });
         });
         sessionList.setItems(filteredSessions);
+        reloadDelay.setOnFinished(e -> loadSessions());
         sessionList.getSelectionModel().selectedItemProperty().addListener(
                 (obs, old, selected) -> {
                     if (selected != null && !updatingSessions) onSessionSelected(selected);
@@ -154,6 +159,8 @@ public class MainController {
     private void loadSessions() {
         AppState state = AppState.get();
         GrpcClient grpc = state.getGrpc();
+        if (grpc == null) return; // signed out
+        int changesBefore = listChanges;
         Task<List<ChatSession>> task = new Task<>() {
             @Override
             protected List<ChatSession> call() {
@@ -161,7 +168,9 @@ public class MainController {
             }
         };
         task.setOnSucceeded(e -> {
-            if (state.getGrpc() == grpc) changeSessions(() -> state.setSessions(task.getValue()));
+            if (state.getGrpc() != grpc) return;
+            changeSessions(() -> state.setSessions(task.getValue()));
+            if (listChanges != changesBefore) reloadDelay.playFromStart();
         });
         // If the connection is gone, reconnecting loads them again.
         task.setOnFailed(e -> {
@@ -484,27 +493,42 @@ public class MainController {
             }
         }
 
-        // Fetch the session if it isn't in our list yet or its group changed ("system");
-        // otherwise just promote it to the top.
+        // The list is ordered by latest message, so only a new one moves its session.
+        String sessionId = event.getSessionId();
+        boolean system = "system".equals(event.getSenderType());
         boolean known = state.getSessions().stream()
-                .anyMatch(s -> s.getSessionId().equals(event.getSessionId()));
-        if (!known || "system".equals(event.getSenderType())) {
+                .anyMatch(s -> s.getSessionId().equals(sessionId));
+        if (late || (system && !known)) {
+            reloadDelay.playFromStart(); // only the server knows where it belongs
+        } else if (system) {
+            refreshSession(sessionId); // its group changed
+        } else if (known) {
+            moveToTop(sessionId);
+        } else {
             GrpcClient grpc = state.getGrpc();
             if (grpc == null) return;
             Task<ChatSession> task = new Task<>() {
                 @Override
                 protected ChatSession call() {
-                    return grpc.getSession(event.getSessionId());
+                    return grpc.getSession(sessionId);
                 }
             };
-            task.setOnSucceeded(e -> changeSessions(() -> state.replaceOrAddSession(task.getValue())));
+            task.setOnSucceeded(e -> {
+                listChanges++;
+                changeSessions(() -> state.replaceOrAddSession(task.getValue()));
+            });
             bg(task);
-        } else if (!old) {
-            state.getSessions().stream()
-                    .filter(s -> s.getSessionId().equals(event.getSessionId()))
-                    .findFirst()
-                    .ifPresent(s -> changeSessions(() -> state.replaceOrAddSession(s)));
         }
+    }
+
+    /** The session has just got a new message. */
+    private void moveToTop(String sessionId) {
+        AppState state = AppState.get();
+        listChanges++;
+        state.getSessions().stream()
+                .filter(s -> s.getSessionId().equals(sessionId))
+                .findFirst()
+                .ifPresent(s -> changeSessions(() -> state.replaceOrAddSession(s)));
     }
 
     // -------------------------------------------------------------------------
@@ -541,9 +565,11 @@ public class MainController {
                 if (sessionId.equals(draftSessionId)) replyField.clear();
                 showNewMessage(sessionId, () ->
                         addBubble(text, "OUTBOUND", Instant.now().toString(), userId, username, "SENT"));
+                moveToTop(sessionId);
             } else {
                 // The server keeps failed messages in the history; show it.
                 if (isSelected(sessionId)) loadMessages(sessionId, true);
+                reloadDelay.playFromStart();
                 showError("Send failed: " + resp.getErrorMessage());
             }
         });
