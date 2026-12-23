@@ -6,7 +6,6 @@ module com.philstar.stargate {
     requires java.desktop;
 
     requires io.grpc;
-    requires tomcat.annotations.api;
 
     opens com.philstar.stargate to javafx.fxml;
     opens com.philstar.stargate.controllers to javafx.fxml;

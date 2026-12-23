@@ -3,12 +3,12 @@ plugins {
     id 'application'
 
     id 'org.openjfx.javafxplugin' version '0.1.0'
-    id 'org.beryx.jlink' version '3.2.1'
+    id 'org.beryx.jlink' version '4.2.0'
 
-    id 'com.google.protobuf' version '0.9.6'
+    id 'com.google.protobuf' version '0.10.1'
 
     // Updated to the modern namespace and version for Strategy 2
-    id 'org.gradlex.extra-java-module-info' version '1.14'
+    id 'org.gradlex.extra-java-module-info' version '1.14.2'
 }
 
 group = 'com.philstar'
@@ -28,9 +28,9 @@ repositories {
 // Versions
 // ---------------------------------------------------------------------------
 ext {
-    grpcVersion      = '1.69.1'
-    protobufVersion  = '3.25.8'
-    javafxVersion    = '21.0.2'
+    grpcVersion      = '1.86.0'
+    protobufVersion  = '3.25.9'
+    javafxVersion    = '25.0.5.1'
 }
 
 // ---------------------------------------------------------------------------
@@ -53,10 +53,9 @@ dependencies {
     implementation "io.grpc:grpc-api:${grpcVersion}"
 
     implementation "com.google.protobuf:protobuf-java:${protobufVersion}"
-    implementation 'org.apache.tomcat:annotations-api:6.0.53'
-    implementation 'ch.qos.logback:logback-classic:1.5.32'
+    implementation 'ch.qos.logback:logback-classic:1.6.10'
 
-    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testImplementation 'org.junit.jupiter:junit-jupiter:6.1.3'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
@@ -145,9 +144,7 @@ extraJavaModuleInfo {
         uses("io.grpc.ServerProvider") // Optional for clients, but good to have just in case
     }
 
-    // You still leave Tomcat Annotations separate because it's unrelated
     // Add these minor stragglers so Beryx doesn't try to merge them!
-    module("org.apache.tomcat:annotations-api", "tomcat.annotations.api") { exportAllPackages() }
 
     module("com.google.android:annotations", "com.google.android.annotations") { exportAllPackages() }
     module("org.codehaus.mojo:animal-sniffer-annotations", "animal_sniffer.annotations") { exportAllPackages() }
