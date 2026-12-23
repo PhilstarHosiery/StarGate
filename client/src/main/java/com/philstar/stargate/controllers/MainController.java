@@ -7,6 +7,7 @@ import com.philstar.stargate.proto.ActionResponse;
 import com.philstar.stargate.proto.ChatSession;
 import com.philstar.stargate.proto.Message;
 import com.philstar.stargate.proto.MessageEvent;
+import com.philstar.stargate.ui.Emoji;
 import com.philstar.stargate.ui.SessionCell;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -312,14 +313,13 @@ public class MainController {
         boolean out  = "OUTBOUND".equals(direction);
         boolean mine = out && AppState.get().getUserId().equals(sentByUserId);
 
-        Label textLabel = new Label(text);
-        textLabel.setWrapText(true);
-        textLabel.setMaxWidth(420);
-        textLabel.setPadding(new Insets(8, 14, 8, 14));
+        Region textNode = Emoji.createText(text);
+        textNode.setMaxWidth(420);
+        textNode.setPadding(new Insets(8, 14, 8, 14));
         if (out) {
-            textLabel.getStyleClass().add(mine ? "bubble-out-mine" : "bubble-out-other");
+            textNode.getStyleClass().add(mine ? "bubble-out-mine" : "bubble-out-other");
         } else {
-            textLabel.getStyleClass().add("bubble-in");
+            textNode.getStyleClass().add("bubble-in");
         }
 
         String meta = formatTime(timestamp);
@@ -335,7 +335,7 @@ public class MainController {
         if (failed) metaLabel.getStyleClass().add("bubble-failed");
         if (out) metaLabel.setAlignment(Pos.CENTER_RIGHT);
 
-        VBox bubble = new VBox(2, textLabel, metaLabel);
+        VBox bubble = new VBox(2, textNode, metaLabel);
 
         HBox row = new HBox(bubble);
         row.setPadding(new Insets(3, 12, 3, 12));

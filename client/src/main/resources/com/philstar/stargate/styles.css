@@ -264,6 +264,16 @@
     -fx-font-size: 13px;
 }
 
+/* Messages with emoji are a TextFlow, whose text does not use -fx-text-fill. */
+.bubble-in > .message-text {
+    -fx-fill: #222;
+}
+
+.bubble-out-mine > .message-text,
+.bubble-out-other > .message-text {
+    -fx-fill: white;
+}
+
 .bubble-time {
     -fx-font-size: 10px;
     -fx-text-fill: #999;

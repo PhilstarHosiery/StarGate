@@ -93,3 +93,7 @@ cargo run -- --create-user
 # or on Windows:
 run.bat --create-user
 ```
+
+## Credits
+
+Emoji graphics: [Twemoji](https://github.com/jdecked/twemoji) 17.0.3, © Twitter, Inc and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). They are bundled unmodified in `client/src/main/resources/com/philstar/stargate/twemoji.zip`.
