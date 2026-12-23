@@ -69,7 +69,9 @@ cp backend/config/config.example.yaml backend/config/config.yaml
 
 ### TLS
 
-Without a certificate, gRPC runs in plaintext: passwords and SMS contents are readable on the LAN, and the server logs a warning at startup. To enable TLS, create a self-signed certificate for the address clients connect to (`HOST` in `GrpcClient.java`). Use `DNS:` for a hostname or `IP:` for an IP address:
+Without a certificate, gRPC runs in plaintext: passwords and SMS contents are readable on the LAN, and the server logs a warning at startup.
+
+The repository includes Philstar's `server.crt`, so clients built from it use TLS and connect only to the server holding the matching private key, which is not in the repository. **For your own deployment, replace it with your own certificate:** set `HOST` in `GrpcClient.java` to your server, then create a self-signed certificate for that address. Use `DNS:` for a hostname or `IP:` for an IP address:
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
@@ -77,7 +79,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -subj "/CN=stargate" -addext "subjectAltName=DNS:stargate.local.philstar.biz"
 ```
 
-1. Copy `server.crt` to `client/src/main/resources/com/philstar/stargate/` and rebuild the client. The client then uses TLS and trusts only that certificate.
+1. Replace `client/src/main/resources/com/philstar/stargate/server.crt` with your `server.crt` and rebuild the client. The client trusts only that certificate. To build a client that connects in plaintext, e.g. to a local test server, delete the file instead.
 2. Put both files on the server and set `server.tls_cert` and `server.tls_key` in `config.yaml`. Keep `server.key` private and out of git.
 
 Switch the server and all clients together: a TLS client cannot talk to a plaintext server, or the reverse. In Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`.
