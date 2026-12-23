@@ -69,12 +69,12 @@ cp backend/config/config.example.yaml backend/config/config.yaml
 
 ### TLS
 
-Without a certificate, gRPC runs in plaintext: passwords and SMS contents are readable on the LAN, and the server logs a warning at startup. To enable TLS, create a self-signed certificate for the address clients connect to (`HOST` in `GrpcClient.java`):
+Without a certificate, gRPC runs in plaintext: passwords and SMS contents are readable on the LAN, and the server logs a warning at startup. To enable TLS, create a self-signed certificate for the address clients connect to (`HOST` in `GrpcClient.java`). Use `DNS:` for a hostname or `IP:` for an IP address:
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -keyout server.key -out server.crt \
-  -subj "/CN=stargate" -addext "subjectAltName=IP:192.168.0.30"
+  -subj "/CN=stargate" -addext "subjectAltName=DNS:stargate.local.philstar.biz"
 ```
 
 1. Copy `server.crt` to `client/src/main/resources/com/philstar/stargate/` and rebuild the client. The client then uses TLS and trusts only that certificate.
