@@ -2,6 +2,7 @@ package com.philstar.stargate;
 
 import java.awt.SystemTray;
 import javafx.application.Application;
+import javafx.collections.ListChangeListener;
 import javafx.fxml.FXMLLoader;
 import javafx.scene.Scene;
 import javafx.scene.image.Image;
@@ -24,9 +25,21 @@ public class StarGateApp extends Application {
         primaryStage = stage;
         stage.setTitle(GradleProject.ApplicationName + " " + GradleProject.ApplicationVersion);
         stage.setResizable(true);
-        stage.getIcons().add(new Image(StarGateApp.class.getResourceAsStream("app.png")));
+        setIconOnAllWindows();
         showLogin();
         stage.show();
+    }
+
+    /** Gives every window the app icon as it opens, including dialogs, which do not inherit it. */
+    static void setIconOnAllWindows() {
+        Image icon = new Image(StarGateApp.class.getResourceAsStream("app.png"));
+        Window.getWindows().addListener((ListChangeListener<Window>) change -> {
+            while (change.next()) {
+                for (Window w : change.getAddedSubList()) {
+                    if (w instanceof Stage s && s.getIcons().isEmpty()) s.getIcons().add(icon);
+                }
+            }
+        });
     }
 
     public static void showLogin() throws IOException {

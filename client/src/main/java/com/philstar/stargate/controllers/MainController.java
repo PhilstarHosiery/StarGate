@@ -22,6 +22,7 @@ import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Parent;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.util.Duration;
@@ -355,9 +356,12 @@ public class MainController {
     }
 
     private void scrollToBottom() {
-        // Two deferred pulses: first lets JavaFX process the new nodes,
-        // second fires after layout so the ScrollPane knows its full height.
-        Platform.runLater(() -> Platform.runLater(() -> messagesScroll.setVvalue(1.0)));
+        // Lay out the new messages first: when the content grows later, the
+        // ScrollPane keeps its old position instead of staying at the bottom.
+        Parent root = messagesScroll.getScene().getRoot();
+        root.applyCss();
+        root.layout();
+        messagesScroll.setVvalue(messagesScroll.getVmax());
     }
 
     // -------------------------------------------------------------------------
