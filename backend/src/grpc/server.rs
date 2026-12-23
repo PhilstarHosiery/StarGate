@@ -157,6 +157,45 @@ impl StarGateService {
         })
     }
 
+    /// The IDs of a contact's sessions, for `notify_changed`.
+    async fn sessions_of(&self, phone: &str) -> Vec<String> {
+        self.db
+            .get_session_ids_by_phone(phone)
+            .await
+            .inspect_err(|e| warn!(err = %e, "sessions_of: lookup failed"))
+            .unwrap_or_default()
+    }
+
+    /// Tells everyone with access to one of the groups (None: unassigned) to
+    /// fetch these sessions again, except the client that made the change if
+    /// given. The change is stored already, so failures are only logged.
+    async fn notify_changed(
+        &self,
+        session_ids: &[String],
+        group_ids: &[Option<String>],
+        except: Option<TokenHash>,
+    ) {
+        let mut targets = Vec::new();
+        for group_id in group_ids {
+            match self
+                .db
+                .get_users_with_access_to_group(group_id.as_deref())
+                .await
+            {
+                Ok(users) => targets.extend(users),
+                Err(e) => warn!(err = %e, "notify_changed: users with access lookup failed"),
+            }
+        }
+        for session_id in session_ids {
+            let event = pb::MessageEvent {
+                session_id: session_id.clone(),
+                sender_type: "system".to_string(),
+                ..Default::default()
+            };
+            self.streams.broadcast(&event, &targets, except);
+        }
+    }
+
     /// Builds the wire session, resolving the contact's group and name.
     async fn chat_session(&self, session: Session, op: &str) -> pb::ChatSession {
         let contact = match self.db.get_contact_by_phone(&session.contact_phone).await {
@@ -434,10 +473,19 @@ impl StarGateCore for StarGateService {
         request: Request<pb::RetireRequest>,
     ) -> RpcResult<pb::ChatSession> {
         let caller = self.authenticate_admin(request.metadata()).await?;
+        let caller_session = session_of(request.metadata());
         let req = request.into_inner();
         if req.contact_phone.is_empty() {
             return Err(Status::invalid_argument("contact_phone is required"));
         }
+        // Afterwards they belong to the archived contact, which keeps the group.
+        let old_sessions = self.sessions_of(&req.contact_phone).await;
+        let old_group = self
+            .db
+            .get_contact_by_phone(&req.contact_phone)
+            .await
+            .map_err(|e| internal("RetireContact", e))?
+            .and_then(|c| c.group_id);
         let session = self
             .db
             .retire_contact(&req.contact_phone)
@@ -447,6 +495,14 @@ impl StarGateCore for StarGateService {
                 e => internal("RetireContact", e),
             })?;
         info!(phone = %req.contact_phone, by = %caller.user_id, "RetireContact: success");
+        self.notify_changed(&old_sessions, &[old_group], caller_session)
+            .await;
+        self.notify_changed(
+            std::slice::from_ref(&session.session_id),
+            &[None],
+            caller_session,
+        )
+        .await;
         Ok(Response::new(pb::ChatSession {
             session_id: session.session_id,
             contact_phone: session.contact_phone,
@@ -465,15 +521,18 @@ impl StarGateCore for StarGateService {
         if req.contact_phone.is_empty() || req.name.is_empty() {
             return Ok(Response::new(fail("contact_phone and name are required")));
         }
-        self.accessible_contact(&caller, &req.contact_phone).await?;
+        let contact = self.accessible_contact(&caller, &req.contact_phone).await?;
         self.db
             .rename_contact(&req.contact_phone, &req.name)
             .await
             .map_err(|e| internal("RenameContact", e))?;
+        let sessions = self.sessions_of(&req.contact_phone).await;
+        self.notify_changed(&sessions, &[contact.group_id], None)
+            .await;
         Ok(Response::new(ok()))
     }
 
-    /// Moves a contact to a group and tells everyone who can now see it.
+    /// Moves a contact to a group and tells everyone who can, or could, see it.
     async fn assign_contact(
         &self,
         request: Request<pb::AssignRequest>,
@@ -485,6 +544,11 @@ impl StarGateCore for StarGateService {
                 "contact_phone and group_id are required",
             )));
         }
+        let contact = self
+            .db
+            .get_contact_by_phone(&req.contact_phone)
+            .await
+            .map_err(|e| internal("AssignContact", e))?;
         self.db
             .assign_contact(&req.contact_phone, &req.group_id)
             .await
@@ -492,30 +556,11 @@ impl StarGateCore for StarGateService {
 
         info!(phone = %req.contact_phone, group_id = %req.group_id, by = %caller.user_id, "AssignContact: success");
 
-        let session = match self.db.get_open_session_by_phone(&req.contact_phone).await {
-            Ok(session) => session,
-            Err(e) => {
-                warn!(err = %e, "AssignContact: GetOpenSessionByPhone failed");
-                None
-            }
-        };
-        if let Some(session) = session {
-            match self
-                .db
-                .get_users_with_access_to_group(Some(&req.group_id))
-                .await
-            {
-                Err(e) => warn!(err = %e, "AssignContact: GetUsersWithAccessToGroup failed"),
-                Ok(targets) => {
-                    let event = pb::MessageEvent {
-                        session_id: session.session_id,
-                        sender_type: "system".to_string(),
-                        ..Default::default()
-                    };
-                    self.streams.broadcast(&event, &targets, None);
-                }
-            }
-        }
+        // Those who can no longer see it are told too, so that they drop it.
+        let old_group = contact.and_then(|c| c.group_id);
+        let sessions = self.sessions_of(&req.contact_phone).await;
+        self.notify_changed(&sessions, &[old_group, Some(req.group_id)], None)
+            .await;
 
         Ok(Response::new(ok()))
     }
@@ -545,6 +590,7 @@ impl StarGateCore for StarGateService {
         request: Request<pb::CreateSessionRequest>,
     ) -> RpcResult<pb::ChatSession> {
         let caller = self.authenticate(request.metadata()).await?;
+        let caller_session = session_of(request.metadata());
         let req = request.into_inner();
         if req.phone_number.is_empty() || req.group_id.is_empty() {
             return Err(Status::invalid_argument(
@@ -576,6 +622,12 @@ impl StarGateCore for StarGateService {
             }
             Err(e) => return Err(internal("CreateSession", e)),
         };
+        self.notify_changed(
+            std::slice::from_ref(&session.session_id),
+            &[Some(req.group_id.clone())],
+            caller_session,
+        )
+        .await;
         Ok(Response::new(pb::ChatSession {
             session_id: session.session_id,
             contact_phone: session.contact_phone,
@@ -1175,6 +1227,78 @@ mod tests {
 
         let again = upload(&file).await;
         assert_eq!((again.added_received, again.already_stored), (0, 1));
+    }
+
+    /// The session IDs that HR, Welding and Logistics are told to fetch again.
+    async fn events(f: &Fixture, change: impl AsyncFnOnce()) -> Vec<Vec<String>> {
+        let inboxes = [&f.hr, &f.welding, &f.logistics].map(|token| {
+            let user = f.svc.tokens.validate(token).unwrap();
+            f.svc.streams.register(&user, hash(token))
+        });
+        change().await;
+        f.svc.streams.close_all();
+        let mut seen = Vec::new();
+        for inbox in inboxes {
+            let events: Vec<_> = inbox.map(Result::unwrap).collect().await;
+            assert!(events.iter().all(|e| e.sender_type == "system"));
+            seen.push(events.into_iter().map(|e| e.session_id).collect());
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn contact_changes_reach_everyone_affected_once() {
+        let f = fixture().await;
+        let welder = vec![f.welder_session.clone()];
+        let none = Vec::<String>::new();
+
+        let seen = events(&f, async || {
+            let request = req(&f.welding, rename(WELDER));
+            f.svc.rename_contact(request).await.unwrap();
+        })
+        .await;
+        assert_eq!(seen, [welder.clone(), welder.clone(), none.clone()]);
+
+        let groups = f.svc.db.list_groups().await.unwrap();
+        let logistics = groups.iter().find(|g| g.group_name == "Logistics").unwrap();
+        let seen = events(&f, async || {
+            let assign = pb::AssignRequest {
+                contact_phone: WELDER.to_string(),
+                group_id: logistics.group_id.clone(),
+            };
+            f.svc.assign_contact(req(&f.hr, assign)).await.unwrap();
+        })
+        .await;
+        assert_eq!(seen, [welder.clone(), welder.clone(), welder.clone()]);
+        assert_eq!(
+            code(
+                f.svc
+                    .get_session(req(&f.welding, session(&welder[0])))
+                    .await
+            ),
+            Code::PermissionDenied // tells the client to drop it
+        );
+
+        // The client that starts a conversation or retires a number has the result.
+        let seen = events(&f, async || {
+            let create = pb::CreateSessionRequest {
+                phone_number: "09170000009".to_string(),
+                group_id: f.welding_id.clone(),
+                contact_name: String::new(),
+            };
+            f.svc.create_session(req(&f.welding, create)).await.unwrap();
+        })
+        .await;
+        assert_eq!((seen[0].len(), seen[1].len(), seen[2].len()), (1, 0, 0));
+
+        let seen = events(&f, async || {
+            let retire = pb::RetireRequest {
+                contact_phone: WELDER.to_string(),
+            };
+            f.svc.retire_contact(req(&f.hr, retire)).await.unwrap();
+        })
+        .await;
+        assert_eq!(seen, [none.clone(), none, welder]);
     }
 
     #[tokio::test]

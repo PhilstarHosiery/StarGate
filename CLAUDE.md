@@ -42,7 +42,7 @@ Centralized, real-time SMS Gateway for Philstar. Remote contacts text a central 
    - **Found** → route to that contact's group.
    - **Not found** → create an "Unknown" contact with `group_id = NULL`; push only to HR (`has_global_access = true`).
 3. The backend pushes the message via gRPC stream to all connected clients with permission for that group.
-4. HR calls `RenameContact` and `AssignContact` → the backend updates the DB and pushes a `MessageEvent` to all users with permission to the newly assigned group.
+4. HR calls `RenameContact` and `AssignContact` → the backend updates the DB and pushes a "system" `MessageEvent` to all users with permission to the old or new group; clients fetch the session again, or drop it if they lost access.
 
 ### Outbound (Sticky SIM)
 - Each Contact has an `assigned_sim` (1 = Globe, 2 = Smart) set from whichever SIM received the first inbound message; 0 = not yet known (contact created by an outbound message).
@@ -67,10 +67,10 @@ Defined in `proto/stargate.proto`. The service is `StarGateCore`.
 | `GetSession` | Unary | Single session by ID |
 | `GetMessages` | Unary | All messages in a session |
 | `SendReply` | Unary | Store outbound message (OPEN sessions only), send via SMS gateway, broadcast to peers |
-| `RenameContact` | Unary | Set display name on a contact |
+| `RenameContact` | Unary | Set display name on a contact; broadcasts the change |
 | `AssignContact` | Unary | Move contact to a group; broadcasts re-routing event |
-| `RetireContact` | Unary | Archive old contact (rename to `phone-old`, then `phone-old-2`, …) and close its session, create fresh unknown contact |
-| `CreateSession` | Unary | Start an outbound conversation to a new phone number (normalized to E.164) |
+| `RetireContact` | Unary | Archive old contact (rename to `phone-old`, then `phone-old-2`, …) and close its session, create fresh unknown contact; broadcasts the change |
+| `CreateSession` | Unary | Start an outbound conversation to a new phone number (normalized to E.164); broadcasts the new session |
 | `ListUsers` | Unary | Admin: all users with their group mappings |
 | `CreateUser` | Unary | Admin: add a new user |
 | `DeleteUser` | Unary | Admin: remove a user |

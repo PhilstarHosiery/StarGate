@@ -140,7 +140,9 @@ message Message {
 message MessageEvent {
   string session_id      = 1;
   string message_text    = 2;
-  string sender_type     = 3;  // "Contact" | user_id of the replying user
+  string sender_type     = 3;  // "Contact" | user_id of the replying user | "system"
+  // "system": the session is new or its contact was renamed, assigned or retired.
+  // Fetch it again with GetSession, and drop it on PERMISSION_DENIED.
   string timestamp       = 4;  // ISO 8601
   string sender_username = 5;  // empty for inbound
   // Set only when an earlier outbound message was "DELIVERED" or "FAILED".

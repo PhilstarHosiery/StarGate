@@ -9,6 +9,7 @@ import com.philstar.stargate.proto.Message;
 import com.philstar.stargate.proto.MessageEvent;
 import com.philstar.stargate.ui.Emoji;
 import com.philstar.stargate.ui.SessionCell;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.awt.EventQueue;
@@ -462,7 +463,7 @@ public class MainController {
         boolean late = age.compareTo(LATE) > 0;
         boolean old  = age.compareTo(OLD) > 0;
 
-        // "system" events (from AssignContact) carry no message text; skip display.
+        // "system" events (a contact was changed or added) carry no message text; skip display.
         if (late && isSelected(event.getSessionId())) {
             loadMessages(event.getSessionId(), !old); // it may belong further up
         } else if (!event.getMessageText().isEmpty()) {
@@ -501,7 +502,7 @@ public class MainController {
         if (late || (system && !known)) {
             reloadDelay.playFromStart(); // only the server knows where it belongs
         } else if (system) {
-            refreshSession(sessionId); // its group changed
+            refreshSession(sessionId); // its name, group or status changed
         } else if (known) {
             moveToTop(sessionId);
         } else {
@@ -777,7 +778,7 @@ public class MainController {
         });
     }
 
-    /** Re-fetches a listed session, leaving it where it is in the list. */
+    /** Re-fetches a listed session, leaving it where it is in the list, or drops it if access was lost. */
     private void refreshSession(String sessionId) {
         AppState state = AppState.get();
         GrpcClient grpc = state.getGrpc();
@@ -788,7 +789,37 @@ public class MainController {
             }
         };
         task.setOnSucceeded(e -> changeSessions(() -> state.updateSession(task.getValue())));
+        task.setOnFailed(e -> {
+            if (state.getGrpc() == grpc && task.getException() instanceof StatusRuntimeException sre
+                    && sre.getStatus().getCode() == Status.Code.PERMISSION_DENIED) {
+                dropSession(sessionId);
+            }
+        });
         bg(task);
+    }
+
+    /** The contact was moved to a group this user cannot see. */
+    private void dropSession(String sessionId) {
+        AppState state = AppState.get();
+        drafts.remove(sessionId);
+        if (isSelected(sessionId)) {
+            String name = contactNameLabel.getText();
+            state.setSelectedSession(null);
+            draftSessionId = null;
+            replyField.clear();
+            messagesBox.getChildren().clear();
+            chatPanel.setVisible(false);
+            chatPanel.setManaged(false);
+            placeholderLabel.setVisible(true);
+            placeholderLabel.setManaged(true);
+            new Alert(Alert.AlertType.INFORMATION,
+                    name + " was moved to a group you do not have access to.", ButtonType.OK).show();
+        }
+        changeSessions(() -> {
+            state.removeSession(sessionId);
+            // Left alone, the ListView selects a neighbour without opening it.
+            if (state.getSelectedSession() == null) sessionList.getSelectionModel().clearSelection();
+        });
     }
 
     // -------------------------------------------------------------------------

@@ -291,7 +291,18 @@ impl Db {
         Ok(row.map(session_from_row))
     }
 
+    /// The IDs of all sessions of a contact, open or closed.
+    pub async fn get_session_ids_by_phone(&self, contact_phone: &str) -> Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT session_id FROM sessions WHERE contact_phone = ?")
+                .bind(contact_phone)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
     /// The open session for a contact, if any.
+    #[cfg(test)]
     pub async fn get_open_session_by_phone(&self, contact_phone: &str) -> Result<Option<Session>> {
         let row: Option<SessionRow> = sqlx::query_as(
             "SELECT session_id, contact_phone, status FROM sessions

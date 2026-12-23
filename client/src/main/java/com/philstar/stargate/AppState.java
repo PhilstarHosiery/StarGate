@@ -110,6 +110,10 @@ public class AppState {
         sessions.add(0, newSession);
     }
 
+    public void removeSession(String sessionId) {
+        sessions.removeIf(s -> s.getSessionId().equals(sessionId));
+    }
+
     /** Replaces a listed session without changing its position; ignored if not listed. */
     public void updateSession(ChatSession session) {
         for (int i = 0; i < sessions.size(); i++) {
