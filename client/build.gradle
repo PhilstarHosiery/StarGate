@@ -12,7 +12,7 @@ plugins {
 }
 
 group = 'com.philstar'
-version = '0.99.1'
+version = '0.99.2'
 
 java {
     toolchain {
